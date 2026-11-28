@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from .auth import ROLE_DROP, ROLE_POWER, ROLE_SHARE, ROLE_UPLOADER, AuthInfo
+from .auth import ROLE_DROP, ROLE_POWER, ROLE_SHARE, ROLE_SPACE, ROLE_UPLOADER, AuthInfo
 from .config import Config
 from .objectstore import (
     Entry,
@@ -32,11 +32,11 @@ from .paths import (
     join_dir_path,
     join_file_path,
     key_within,
-    trim_root,
 )
 from .store import (
     KIND_DROP,
     KIND_SHARE,
+    KIND_SPACE,
     KIND_UPLOAD,
     AuditRecord,
     Grant,
@@ -98,6 +98,7 @@ class PlanUploadArgs:
     part_size_mb: int = 0
     content_type: str = ""
     allow_overwrite: bool = False
+    on_conflict: str = "error"  # "error" | "overwrite" | "rename"
     sha256: str = ""
     retain_days: int = 0
 
@@ -141,6 +142,7 @@ class GrantInfo:
     directory: str
     target_file: str
     note: str
+    key_hint: str
     has_passcode: bool
     max_size_mb: int
     max_total_mb: int
@@ -162,6 +164,7 @@ def to_grant_info(g: Grant) -> GrantInfo:
         directory=g.directory,
         target_file=g.target_file,
         note=g.note,
+        key_hint=g.key_hint,
         has_passcode=g.has_passcode,
         max_size_mb=g.max_size_mb,
         max_total_mb=g.max_total_mb,
@@ -235,6 +238,10 @@ class Service:
         if auth.role != ROLE_POWER:
             raise PermissionDeniedError("仅 poweruser (API key) 可执行此操作")
 
+    def _require_manage(self, auth: AuthInfo) -> None:
+        if auth.role not in (ROLE_POWER, ROLE_SPACE):
+            raise PermissionDeniedError("当前凭据无文件管理（删除/移动/重命名/复制）权限")
+
     def _audit(
         self,
         auth: AuthInfo,
@@ -307,7 +314,10 @@ class Service:
             raise PermissionDeniedError("当前为盲投上传授权，不允许列出目录内容")
         if auth.grant is not None and auth.grant.is_single_file:
             # 单文件分享仅允许看到该文件本身
-            fi = self.os.head(auth.grant.target_file)
+            try:
+                fi = self.os.head(auth.grant.target_file)
+            except ObjectNotFoundError:
+                return ListResult(path="", entries=[], truncated=False, next_token="")
             entry = Entry(
                 name=base_name(fi.path),
                 path=base_name(fi.path),
@@ -416,7 +426,7 @@ class Service:
         allow_overwrite: bool = False,
         retain_days: int = 0,
     ) -> FileInfo:
-        if auth.role not in (ROLE_POWER, ROLE_UPLOADER, ROLE_DROP):
+        if auth.role not in (ROLE_POWER, ROLE_UPLOADER, ROLE_DROP, ROLE_SPACE):
             raise PermissionDeniedError("当前身份不允许写入文件")
         if retain_days < 0 or retain_days > 365:
             raise ValidationError("retain_days 须在 0~365 之间")
@@ -468,10 +478,45 @@ class Service:
             metadata=fi.metadata,
         )
 
+    def _auto_rename_if_exists(self, abs_p: str) -> str:
+        """同名冲突时自动追加 (1), (2)... 后缀（适配移动端连拍/重复传同名文件场景）。"""
+        if not self.os.exists(abs_p):
+            return abs_p
+        parent = dir_name(abs_p)
+        fname = base_name(abs_p)
+        dot = fname.rfind(".")
+        if dot > 0:
+            stem, ext = fname[:dot], fname[dot:]
+        else:
+            stem, ext = fname, ""
+        for idx in range(1, 100):
+            cand_name = f"{stem} ({idx}){ext}"
+            cand = f"{parent}/{cand_name}" if parent else cand_name
+            if not self.os.exists(cand):
+                return cand
+        raise ConflictError(f"同名文件过多，无法自动重命名: {fname}")
+
+    def create_directory(self, auth: AuthInfo, path: str) -> str:
+        """在授权范围内创建空目录占位对象（key 以 '/' 结尾，0 字节）。"""
+        if auth.role not in (ROLE_POWER, ROLE_UPLOADER, ROLE_SPACE):
+            raise PermissionDeniedError("当前身份不允许创建目录")
+        try:
+            rel_clean = clean_dir_path(path)
+        except BadPathError as exc:
+            raise ValidationError(f"目录路径无效: {exc}") from exc
+        if not rel_clean:
+            raise ValidationError("目录名不能为空")
+        abs_dir = self.abs_dir_path(auth, rel_clean)
+        if auth.scope and not key_within(auth.scope, abs_dir):
+            raise PermissionDeniedError("路径超出授权目录范围")
+        self.os.put_bytes(abs_dir + "/", b"", content_type="application/x-directory")
+        self._audit(auth, "create_directory", abs_dir)
+        return self.rel_path(auth, abs_dir)
+
     # ---------- 上传规划、断点续传、合并与放弃 ----------
 
     def plan_upload(self, auth: AuthInfo, args: PlanUploadArgs) -> UploadPlan:
-        if auth.role not in (ROLE_POWER, ROLE_UPLOADER, ROLE_DROP):
+        if auth.role not in (ROLE_POWER, ROLE_UPLOADER, ROLE_DROP, ROLE_SPACE):
             raise PermissionDeniedError("当前身份不允许上传文件")
 
         expires_minutes = args.expires_minutes if args.expires_minutes > 0 else 1440
@@ -510,7 +555,12 @@ class Service:
             if not ok:
                 raise QuotaExceededError(reason)
 
-        if not args.allow_overwrite and self.os.exists(abs_p):
+        conflict_policy = "overwrite" if args.allow_overwrite else (args.on_conflict or "error")
+        if conflict_policy not in ("error", "overwrite", "rename"):
+            raise ValidationError("on_conflict 仅支持 error | overwrite | rename")
+        if conflict_policy == "rename":
+            abs_p = self._auto_rename_if_exists(abs_p)
+        elif conflict_policy == "error" and self.os.exists(abs_p):
             raise ConflictError(
                 f"目标已存在: {self.rel_path(auth, abs_p)} (如需覆盖请传 allow_overwrite=true)"
             )
@@ -896,10 +946,10 @@ class Service:
         out.sort(key=lambda item: (item.path, item.upload_id))
         return out
 
-    # ---------- 文件管理（PowerUser 专属，全量防线校验） ----------
+    # ---------- 文件管理（PowerUser 与 Space 读写码用户，严格受限于各自作用域） ----------
 
     def delete_file(self, auth: AuthInfo, path: str) -> None:
-        self._require_power(auth)
+        self._require_manage(auth)
         abs_p = self.abs_file_path(auth, path)
         if not self.os.exists(abs_p):
             raise NotFoundError(f"文件不存在: {path}")
@@ -915,17 +965,57 @@ class Service:
         max_items: int = 1000,
         confirm: bool = False,
     ) -> int:
-        self._require_power(auth)
+        self._require_manage(auth)
         if not confirm:
             raise ValidationError("删除目录不可逆：确认后请带 confirm=true 重新调用")
         if max_items <= 0 or max_items > 10_000:
             max_items = 1000
-        d = self.abs_dir_path(auth, directory)
-        if not d:
+        try:
+            rel_clean = clean_dir_path(directory)
+        except BadPathError as exc:
+            raise ValidationError(f"目录路径无效: {exc}") from exc
+        if not rel_clean:
             raise ValidationError("拒绝删除整个根目录；请指定具体子目录")
+        d = self.abs_dir_path(auth, rel_clean)
+        if auth.scope and not key_within(auth.scope, d):
+            raise PermissionDeniedError("路径超出授权目录范围")
         deleted = self.os.delete_prefix(d, max_items)
         self._audit(auth, "delete_tree", d, f"deleted={deleted}")
         return deleted
+
+    def batch_delete(
+        self,
+        auth: AuthInfo,
+        *,
+        files: list[str] | None = None,
+        dirs: list[str] | None = None,
+    ) -> dict[str, int]:
+        self._require_manage(auth)
+        file_list = files or []
+        dir_list = dirs or []
+        if not file_list and not dir_list:
+            raise ValidationError("请至少指定一个要删除的文件或目录")
+        if len(file_list) + len(dir_list) > 200:
+            raise ValidationError("单次批量删除上限为 200 项")
+
+        deleted_files = 0
+        deleted_objects = 0
+        for f in file_list:
+            abs_p = self.abs_file_path(auth, f)
+            if self.os.exists(abs_p):
+                self.os.delete(abs_p)
+                self.store.clear_expiry(abs_p)
+                deleted_files += 1
+        for d in dir_list:
+            deleted_objects += self.delete_tree(auth, d, max_items=2000, confirm=True)
+
+        self._audit(
+            auth,
+            "batch_delete",
+            auth.scope or "/",
+            f"files={deleted_files} dir_objects={deleted_objects}",
+        )
+        return {"deleted_files": deleted_files, "deleted_dir_objects": deleted_objects}
 
     def copy_file(
         self,
@@ -935,7 +1025,7 @@ class Service:
         *,
         allow_overwrite: bool = False,
     ) -> None:
-        self._require_power(auth)
+        self._require_manage(auth)
         src_abs = self.abs_file_path(auth, src)
         dst_abs = self.abs_file_path(auth, dst)
         if src_abs == dst_abs:
@@ -955,7 +1045,7 @@ class Service:
         *,
         allow_overwrite: bool = False,
     ) -> None:
-        self._require_power(auth)
+        self._require_manage(auth)
         src_abs = self.abs_file_path(auth, src)
         dst_abs = self.abs_file_path(auth, dst)
         if src_abs == dst_abs:
@@ -978,7 +1068,7 @@ class Service:
         as_attachment: bool = False,
         filename: str = "",
     ) -> tuple[str, datetime]:
-        self._require_power(auth)
+        self._require_manage(auth)
         if expires_minutes <= 0:
             expires_minutes = 360
         if expires_minutes > MAX_PRESIGN_MINUTES:
@@ -1146,6 +1236,50 @@ class Service:
         drop_url = f"{self.cfg.public_url}/u/{token}"
         self._audit(auth, "create_drop_link", d or "/", f"id={grant.id} blind={blind} max_mb={max_size_mb}")
         return drop_url, grant
+
+    def create_share_key(
+        self,
+        auth: AuthInfo,
+        directory: str = "",
+        *,
+        ttl_minutes: int = 1440,
+        custom_key: str = "",
+        max_size_mb: int = 0,
+        max_total_mb: int = 0,
+        max_files: int = 0,
+        note: str = "",
+        allow_root: bool = False,
+    ) -> tuple[str, str, str, Grant]:
+        """创建 Send Anywhere 风格的易输入短 share_key（默认 6 位数字），持有者可在 Web GUI 上任意读写指定目录及其子目录。"""
+        self._require_power(auth)
+        d = self.abs_dir_path(auth, directory)
+        if not d and not allow_root:
+            raise ValidationError("未指定 directory（授权整个根目录读写风险极高）；如确需授权根目录请传 allow_root=true")
+        if max_size_mb < 0 or max_total_mb < 0 or max_files < 0:
+            raise ValidationError("大小与文件数上限不能为负")
+        ttl = self._validate_grant_ttl(ttl_minutes)
+        try:
+            plain_key, grant = self.store.create_space_key(
+                directory=d,
+                ttl=ttl,
+                custom_key=custom_key,
+                note=note.strip(),
+                max_size_mb=max_size_mb,
+                max_total_mb=max_total_mb,
+                max_files=max_files,
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+
+        web_url = f"{self.cfg.public_url}/"
+        quick_url = f"{self.cfg.public_url}/k/{plain_key}"
+        self._audit(
+            auth,
+            "create_share_key",
+            d or "/",
+            f"id={grant.id} hint={grant.key_hint} max_mb={max_size_mb}",
+        )
+        return plain_key, web_url, quick_url, grant
 
     def list_grants(self, auth: AuthInfo) -> list[GrantInfo]:
         self._require_power(auth)

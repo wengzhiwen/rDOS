@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -15,17 +16,36 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-GrantKind = Literal["upload", "share", "drop"]
+GrantKind = Literal["upload", "share", "drop", "space"]
 
 KIND_UPLOAD: GrantKind = "upload"
 KIND_SHARE: GrantKind = "share"
 KIND_DROP: GrantKind = "drop"
+KIND_SPACE: GrantKind = "space"
 
 _TOKEN_PREFIXES: dict[GrantKind, str] = {
     KIND_UPLOAD: "ukey",
     KIND_SHARE: "share",
     KIND_DROP: "drop",
+    KIND_SPACE: "skey",
 }
+
+_SHARE_KEY_NORM_RE = re.compile(r"^[a-z0-9]{4,24}$")
+
+
+def normalize_share_key(raw: str) -> str:
+    """规范化短 share key：忽略空格与短横线、统一转小写（例如 '482 915' / 'Team-01' -> '482915' / 'team01'）。"""
+    cleaned = (raw or "").strip().lower().replace(" ", "").replace("-", "")
+    if not _SHARE_KEY_NORM_RE.match(cleaned):
+        return ""
+    return cleaned
+
+
+def mask_share_key(normalized_key: str) -> str:
+    """生成用于管理列表识别的脱敏短码提示（如 '58***1'）。"""
+    if len(normalized_key) <= 4:
+        return normalized_key[0] + "***"
+    return f"{normalized_key[:2]}***{normalized_key[-1]}"
 
 
 def token_prefix(kind: GrantKind) -> str:
@@ -94,6 +114,7 @@ class Grant:
     uploaded_bytes: int
     created_at: datetime
     expires_at: datetime
+    key_hint: str = ""
     last_used_at: datetime | None = None
     revoked_at: datetime | None = None
 
@@ -150,6 +171,7 @@ CREATE TABLE IF NOT EXISTS grants (
     id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
     secret_hash TEXT NOT NULL,
+    key_hint TEXT NOT NULL DEFAULT '',
     passcode_hash TEXT NOT NULL DEFAULT '',
     directory TEXT NOT NULL,
     target_file TEXT NOT NULL DEFAULT '',
@@ -169,6 +191,7 @@ CREATE TABLE IF NOT EXISTS grants (
 );
 
 CREATE INDEX IF NOT EXISTS idx_grants_kind_expires ON grants(kind, expires_at);
+CREATE INDEX IF NOT EXISTS idx_grants_kind_hash ON grants(kind, secret_hash);
 
 CREATE TABLE IF NOT EXISTS tracked_uploads (
     upload_id TEXT PRIMARY KEY,
@@ -213,10 +236,12 @@ def _row_to_grant(row: sqlite3.Row) -> Grant:
     created_at = _parse_dt(row["created_at"])
     expires_at = _parse_dt(row["expires_at"])
     assert created_at is not None and expires_at is not None
+    keys = row.keys()
     return Grant(
         id=row["id"],
         kind=row["kind"],
         secret_hash=row["secret_hash"],
+        key_hint=row["key_hint"] if "key_hint" in keys else "",
         passcode_hash=row["passcode_hash"],
         directory=row["directory"],
         target_file=row["target_file"],
@@ -278,9 +303,18 @@ class Store:
             self._conn.execute("PRAGMA synchronous=FULL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=5000")
+            # 兼容已有 v2 数据库平滑升级 key_hint 列
+            cols = {
+                r["name"]
+                for r in self._conn.execute("PRAGMA table_info(grants)").fetchall()
+            }
+            if cols and "key_hint" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE grants ADD COLUMN key_hint TEXT NOT NULL DEFAULT ''"
+                )
             self._conn.executescript(_SCHEMA_SQL)
             self._conn.execute(
-                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2')"
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '3')"
             )
             self._conn.commit()
 
@@ -380,6 +414,102 @@ class Store:
             if grant.expires_at <= now:
                 return None
             return grant
+
+    def create_space_key(
+        self,
+        *,
+        directory: str,
+        ttl: timedelta,
+        custom_key: str = "",
+        note: str = "",
+        max_size_mb: int = 0,
+        max_total_mb: int = 0,
+        max_files: int = 0,
+    ) -> tuple[str, Grant]:
+        """创建 Send Anywhere 风格的短读写码（默认 6 位纯数字，亦支持自定义短码），保证在有效期内无哈希冲突。"""
+        now = self._now()
+        now_s = _fmt_dt(now)
+        expires_at = now + ttl
+
+        with self._lock:
+            for _ in range(20):
+                if custom_key:
+                    norm = normalize_share_key(custom_key)
+                    if not norm:
+                        raise ValueError("custom_key 仅支持 4~24 位字母或数字（可含空格/短横线）")
+                else:
+                    norm = f"{secrets.randbelow(900_000) + 100_000:06d}"
+
+                sec_hash = hash_secret("space:" + norm)
+                dup = self._conn.execute(
+                    """
+                    SELECT 1 FROM grants
+                    WHERE kind = ? AND secret_hash = ? AND revoked_at IS NULL AND expires_at > ?
+                    """,
+                    (KIND_SPACE, sec_hash, now_s),
+                ).fetchone()
+                if dup is not None:
+                    if custom_key:
+                        raise ValueError("该自定义 share key 当前已被另一个有效空间占用，请更换或先吊销旧授权")
+                    continue
+
+                hint = mask_share_key(norm)
+                for _ in range(5):
+                    gid = secrets.token_hex(4)
+                    try:
+                        with self._conn:
+                            self._conn.execute(
+                                """
+                                INSERT INTO grants (
+                                    id, kind, secret_hash, key_hint, passcode_hash, directory, target_file,
+                                    note, max_size_mb, max_total_mb, max_files, max_downloads, blind,
+                                    created_at, expires_at
+                                ) VALUES (?, ?, ?, ?, '', ?, '', ?, ?, ?, ?, 0, 0, ?, ?)
+                                """,
+                                (
+                                    gid,
+                                    KIND_SPACE,
+                                    sec_hash,
+                                    hint,
+                                    directory,
+                                    note,
+                                    max_size_mb,
+                                    max_total_mb,
+                                    max_files,
+                                    now_s,
+                                    _fmt_dt(expires_at),
+                                ),
+                            )
+                        row = self._conn.execute("SELECT * FROM grants WHERE id = ?", (gid,)).fetchone()
+                        assert row is not None
+                        return norm, _row_to_grant(row)
+                    except sqlite3.IntegrityError:
+                        continue
+        raise RuntimeError("failed to allocate unique space share key")
+
+    def lookup_space_key(self, raw_key: str) -> Grant | None:
+        """校验用户输入的短 share key（自动忽略空格、短横线与大小写）。"""
+        norm = normalize_share_key(raw_key)
+        if not norm:
+            return None
+        want_hash = hash_secret("space:" + norm)
+        now = self._now()
+        now_s = _fmt_dt(now)
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM grants
+                WHERE kind = ? AND secret_hash = ? AND revoked_at IS NULL AND expires_at > ?
+                ORDER BY created_at DESC
+                """,
+                (KIND_SPACE, want_hash, now_s),
+            ).fetchall()
+            for row in rows:
+                grant = _row_to_grant(row)
+                if hmac.compare_digest(want_hash, grant.secret_hash) and grant.expires_at > now:
+                    return grant
+            return None
 
     def get_grant(self, grant_id: str) -> Grant | None:
         with self._lock:

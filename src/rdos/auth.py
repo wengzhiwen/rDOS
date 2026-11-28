@@ -16,6 +16,7 @@ ROLE_POWER = "power"
 ROLE_UPLOADER = "uploader"
 ROLE_SHARE = "share"
 ROLE_DROP = "drop"
+ROLE_SPACE = "space"
 
 
 @dataclass(frozen=True)
@@ -91,8 +92,8 @@ def _mask_token(tok: str) -> str:
 
 
 def redact_path(path: str) -> str:
-    """对 URL 路径中的分享/上传 token 脱敏，同时保留子路由（/meta、/list、/download）便于排障。"""
-    for prefix in ("/api/share/", "/api/drop/", "/s/", "/d/", "/u/"):
+    """对 URL 路径中的分享/上传/空间 token 脱敏，同时保留子路由（/meta、/list、/download）便于排障。"""
+    for prefix in ("/api/share/", "/api/drop/", "/s/", "/d/", "/u/", "/k/"):
         if path.startswith(prefix):
             rest = path[len(prefix) :]
             if "/" in rest:

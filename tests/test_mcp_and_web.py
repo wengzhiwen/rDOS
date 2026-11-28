@@ -87,13 +87,21 @@ async def test_mcp_streamable_http_roles_annotations_and_end_to_end(tmp_path: Pa
                 r = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                 assert r.status_code == 401
 
-                # 2) PowerUser 列出全部 24 个工具，且均携带 ToolAnnotations
+                # 2) PowerUser 列出全部 26 个工具，且均携带 ToolAnnotations
                 code, body = await _mcp_call(client, cfg.api_key, "tools/list")
                 assert code == 200
                 tools = body["result"]["tools"]
                 names = {t["name"] for t in tools}
-                assert len(tools) == 24
-                assert {"create_share_link", "create_drop_link", "resume_upload", "write_text_file", "query_audit_logs"} <= names
+                assert len(tools) == 26
+                assert {
+                    "create_share_key",
+                    "create_directory",
+                    "create_share_link",
+                    "create_drop_link",
+                    "resume_upload",
+                    "write_text_file",
+                    "query_audit_logs",
+                } <= names
                 by_name = {t["name"]: t for t in tools}
                 assert by_name["list_files"]["annotations"]["readOnlyHint"] is True
                 assert by_name["delete_tree"]["annotations"]["destructiveHint"] is True
@@ -117,12 +125,12 @@ async def test_mcp_streamable_http_roles_annotations_and_end_to_end(tmp_path: Pa
                 assert code == 200 and not body["result"]["isError"]
                 utok = body["result"]["structuredContent"]["token"]
 
-                # 4) Uploader 仅看到 10 个受限工具，且禁止调用 power 工具
+                # 4) Uploader 仅看到 11 个受限工具，且禁止调用 power 工具
                 code, body = await _mcp_call(client, utok, "tools/list")
                 assert code == 200
                 u_tools = {t["name"] for t in body["result"]["tools"]}
-                assert len(u_tools) == 10
-                assert "delete_file" not in u_tools and "create_share_link" not in u_tools
+                assert len(u_tools) == 11
+                assert "delete_file" not in u_tools and "create_share_key" not in u_tools
 
                 code, body = await _mcp_call(
                     client,
@@ -265,3 +273,130 @@ async def test_rate_limit_middleware_and_cli_helper(tmp_path: Path) -> None:
     f = tmp_path / "sample.bin"
     f.write_bytes(b"rdos-python")
     assert len(compute_sha256(f)) == 64
+
+
+@pytest.mark.asyncio
+async def test_space_share_key_mobile_web_gui_full_read_write(tmp_path: Path) -> None:
+    app, cfg, store, fake = _build_test_app(tmp_path)
+    try:
+        fake.seed("outside/secret.txt", b"TOP-SECRET")
+        fake.seed("team", b"OUTSIDE-SIBLING-OBJECT")
+
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test", follow_redirects=False) as client:
+                # 1) 首页返回针对移动端优化的 Send Anywhere Web GUI
+                r_home = await client.get("/")
+                assert r_home.status_code == 200 and "text/html" in r_home.headers["content-type"]
+                assert "viewport-fit=cover" in r_home.text
+                assert "rDOS 快传空间" in r_home.text
+
+                # 2) PowerUser 通过 MCP 创建 6 位数字 share_key
+                code, body = await _mcp_call(
+                    client,
+                    cfg.api_key,
+                    "tools/call",
+                    {
+                        "name": "create_share_key",
+                        "arguments": {"directory": "team", "ttl_minutes": 60, "note": "iPhone互传"},
+                    },
+                )
+                assert code == 200 and not body["result"]["isError"]
+                sc = body["result"]["structuredContent"]
+                share_key = sc["share_key"]
+                grant_id = sc["id"]
+                assert len(share_key) == 6 and share_key.isdigit()
+
+                # 3) 测试带空格输入（如 "123 456"）登录并获得 HttpOnly 会话 Cookie
+                spaced_key = f"{share_key[:3]} {share_key[3:]}"
+                r_auth = await client.post("/api/space/auth", json={"key": spaced_key})
+                assert r_auth.status_code == 200
+                assert r_auth.json()["authenticated"] is True
+                assert r_auth.json()["root"] == "team"
+
+                # 4) 在授权目录内执行完整读写管理操作
+                # 4a. 新建子目录 photos/2026
+                r_mk = await client.post("/api/space/mkdir", json={"path": "photos/2026"})
+                assert r_mk.status_code == 200 and r_mk.json()["path"] == "photos/2026"
+
+                # 4b. 快贴文字写入 & 读取 & 在线修改
+                r_tw = await client.post(
+                    "/api/space/text",
+                    json={"directory": "photos/2026", "filename": "memo.txt", "content": "来自 iPhone 的快贴备忘"},
+                )
+                assert r_tw.status_code == 200 and r_tw.json()["path"] == "photos/2026/memo.txt"
+                r_tr = await client.get("/api/space/text", params={"key": "photos/2026/memo.txt"})
+                assert r_tr.status_code == 200 and r_tr.json()["content"] == "来自 iPhone 的快贴备忘"
+
+                # 4c. 连拍同名图片自动重命名 (on_conflict="rename")
+                fake.seed("team/IMG_0001.JPG", b"img1", content_type="image/jpeg")
+                r_up = await client.post(
+                    "/api/space/upload/plan",
+                    json={
+                        "directory": "",
+                        "filename": "IMG_0001.JPG",
+                        "size_bytes": 128,
+                        "content_type": "image/jpeg",
+                        "allow_overwrite": False,
+                        "on_conflict": "rename",
+                    },
+                )
+                assert r_up.status_code == 200
+                assert r_up.json()["path"] == "IMG_0001 (1).JPG"
+
+                # 4d. 复制与重命名/移动
+                r_cp = await client.post(
+                    "/api/space/copy",
+                    json={"src": "IMG_0001.JPG", "dst": "photos/IMG_COPY.JPG"},
+                )
+                assert r_cp.status_code == 200
+                r_mv = await client.post(
+                    "/api/space/rename",
+                    json={"src": "photos/IMG_COPY.JPG", "dst": "photos/2026/IMG_MOVED.JPG"},
+                )
+                assert r_mv.status_code == 200
+
+                # 4e. 列表与内联图片预览 / HTML 防 XSS
+                r_ls = await client.get("/api/space/list", params={"path": "photos/2026"})
+                assert r_ls.status_code == 200
+                by_n = {e["name"]: e for e in r_ls.json()["entries"]}
+                assert by_n["IMG_MOVED.JPG"]["preview_kind"] == "image"
+                assert by_n["memo.txt"]["preview_kind"] == "text"
+
+                r_dl = await client.get("/api/space/download", params={"key": "photos/2026/IMG_MOVED.JPG", "mode": "inline"})
+                assert r_dl.status_code == 302
+                assert fake.get_presigns[-1]["cd"].startswith("inline;")
+
+                # 4f. 越权防线：绝不能读写删 outside/ 或同名外部对象 "team"
+                assert (await client.get("/api/space/text", params={"key": "../outside/secret.txt"})).status_code == 400
+                assert (await client.get("/api/space/download", params={"key": "../outside/secret.txt"})).status_code == 400
+                assert (await client.post("/api/space/delete", json={"files": ["../outside/secret.txt"]})).status_code == 400
+
+                # 4g. 批量删除子目录与文件
+                r_del = await client.post(
+                    "/api/space/delete",
+                    json={"files": ["IMG_0001.JPG"], "dirs": ["photos"]},
+                )
+                assert r_del.status_code == 200
+                assert not fake.exists("team/IMG_0001.JPG")
+                assert not fake.exists("team/photos/2026/memo.txt")
+                assert fake.exists("outside/secret.txt")  # 外部文件完好无损
+
+                # 5) PowerUser 吊销 share_key -> 已登录手机浏览器立即 401 踢出！
+                await _mcp_call(
+                    client,
+                    cfg.api_key,
+                    "tools/call",
+                    {"name": "revoke_grant", "arguments": {"id": grant_id}},
+                )
+                assert (await client.get("/api/space/list")).status_code == 401
+
+                # 6) 防爆破限流：连续 10 次错误短码后第 11 次返回 429
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as attacker:
+                    last_code = 0
+                    for i in range(11):
+                        resp = await attacker.post("/api/space/auth", json={"key": f"0000{i:02d}"})
+                        last_code = resp.status_code
+                    assert last_code == 429
+    finally:
+        store.close()

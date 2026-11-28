@@ -1,4 +1,4 @@
-"""Web 分享页 (/s/{token}, /d/{token})、Web 上传投放页 (/u/{token}) 与健康探针路由。"""
+"""Web GUI 工作空间 (/ 与 /k/{key} 与 /api/space/*)、只读分享页 (/s/{token}, /d/{token})、盲投页 (/u/{token}) 与探针路由。"""
 
 from __future__ import annotations
 
@@ -13,11 +13,12 @@ from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, R
 from starlette.routing import Route
 
 from . import __version__
-from .auth import ROLE_DROP, ROLE_SHARE, AuthInfo, extract_client_ip
+from .auth import ROLE_DROP, ROLE_SHARE, ROLE_SPACE, AuthInfo, SlidingWindowRateLimiter, extract_client_ip
 from .paths import (
     base_name,
     content_disposition,
     is_safe_inline_preview,
+    preview_kind,
 )
 from .service import (
     ConflictError,
@@ -29,9 +30,10 @@ from .service import (
     ServiceError,
     ValidationError,
 )
-from .store import KIND_DROP, KIND_SHARE, Grant, verify_passcode
+from .store import KIND_DROP, KIND_SHARE, KIND_SPACE, Grant, verify_passcode
 
 SHARE_DOWNLOAD_TTL_SECONDS = 3600
+SPACE_COOKIE_NAME = "rdos_space_sess"
 
 _SHARE_HTML_CSP = (
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
@@ -40,6 +42,12 @@ _SHARE_HTML_CSP = (
 _DROP_HTML_CSP = (
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
     "img-src 'self' data:; connect-src 'self' https: http:; frame-ancestors 'none'; base-uri 'none'"
+)
+_SPACE_HTML_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src 'self' data: blob: https: http:; media-src 'self' blob: https: http:; "
+    "frame-src 'self' https: http:; connect-src 'self' https: http:; "
+    "manifest-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
 )
 
 
@@ -75,6 +83,11 @@ def _passcode_cookie_sig(api_key: str, grant: Grant) -> str:
     return hmac.new(api_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
+def _space_cookie_sig(api_key: str, grant: Grant) -> str:
+    msg = f"space:{grant.id}:{grant.secret_hash}".encode("utf-8")
+    return hmac.new(api_key.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
 def _is_passcode_satisfied(request: Request, api_key: str, grant: Grant) -> bool:
     if not grant.has_passcode:
         return True
@@ -103,8 +116,11 @@ def _status_for_error(exc: ServiceError) -> int:
 
 
 def build_web_routes(svc: Service) -> list[Route]:
+    space_html = _load_static_html("space.html")
     share_html = _load_static_html("share.html")
     drop_html = _load_static_html("drop.html")
+    # 针对短码兑换接口独立防爆破限流：单 IP 每分钟最多允许 10 次错误短码尝试
+    failed_key_limiter = SlidingWindowRateLimiter(max_per_minute=10)
 
     def _client_ip(request: Request) -> str:
         host = request.client.host if request.client else ""
@@ -117,18 +133,10 @@ def build_web_routes(svc: Service) -> list[Route]:
             return True
         return False
 
-    # ---------- 基础与健康探针 ----------
+    # ---------- 基础入口与健康探针 ----------
 
     async def index(_request: Request) -> Response:
-        text = (
-            f"rdos v{__version__} 文件暂存交换服务\n\n"
-            "MCP 端点: POST /mcp (Bearer API key 或上传 key)\n"
-            "Web 分享页: /s/<token>\n"
-            "单文件直下短链: /d/<token>\n"
-            "Web 拖拽上传页: /u/<token>\n"
-            "健康检查: /healthz (存活) · /readyz (就绪)\n"
-        )
-        return PlainTextResponse(text, headers=_no_store_headers())
+        return _html_response(space_html, csp=_SPACE_HTML_CSP)
 
     async def healthz(_request: Request) -> Response:
         return PlainTextResponse(f"ok {__version__}\n", headers=_no_store_headers())
@@ -141,7 +149,477 @@ def build_web_routes(svc: Service) -> list[Route]:
         except Exception as exc:
             return _json_response({"ok": False, "error": str(exc)}, 503)
 
-    # ---------- Web 分享页 (/s/{token} & /d/{token} & /api/share/{token}/*) ----------
+    # ---------- Send Anywhere 风格读写工作空间 (/ , /k/{key} , /api/space/*) ----------
+
+    def _lookup_space_from_request_sync(header_key: str, cookie_val: str) -> Grant | None:
+        if header_key:
+            g = svc.store.lookup_space_key(header_key)
+            if g is not None:
+                svc.store.touch_grant(g.id)
+            return g
+        if not cookie_val or "." not in cookie_val:
+            return None
+        gid, sig = cookie_val.split(".", 1)
+        if not gid or not sig:
+            return None
+        g = svc.store.get_grant(gid)
+        if g is None or g.kind != KIND_SPACE or g.revoked_at is not None:
+            return None
+        if g.expires_at <= svc.now():
+            return None
+        expected = _space_cookie_sig(svc.cfg.api_key, g)
+        if not hmac.compare_digest(sig, expected):
+            return None
+        return g
+
+    async def _require_space(request: Request) -> tuple[Grant | None, AuthInfo | None, Response | None]:
+        hdr_key = request.headers.get("x-rdos-share-key", "").strip()
+        cookie_val = request.cookies.get(SPACE_COOKIE_NAME, "").strip()
+        grant = await anyio.to_thread.run_sync(_lookup_space_from_request_sync, hdr_key, cookie_val)
+        if grant is None:
+            return None, None, _json_response({"error": "读写码无效、已过期或已退出，请重新输入 Share Key"}, 401)
+        ip = _client_ip(request)
+        auth = AuthInfo(
+            role=ROLE_SPACE,
+            scope=grant.directory,
+            key_id=grant.id,
+            grant=grant,
+            client_ip=ip,
+        )
+        return grant, auth, None
+
+    def _set_space_cookie(resp: Response, request: Request, grant: Grant) -> None:
+        rem = max(60, int((grant.expires_at - svc.now()).total_seconds()))
+        sig = _space_cookie_sig(svc.cfg.api_key, grant)
+        resp.set_cookie(
+            key=SPACE_COOKIE_NAME,
+            value=f"{grant.id}.{sig}",
+            max_age=min(rem, 30 * 86400),
+            httponly=True,
+            samesite="lax",
+            secure=_is_https_request(request),
+            path="/",
+        )
+
+    def _space_session_payload(grant: Grant) -> dict[str, Any]:
+        rem = max(0, int((grant.expires_at - svc.now()).total_seconds()))
+        return {
+            "authenticated": True,
+            "id": grant.id,
+            "key_hint": grant.key_hint,
+            "root": grant.directory,
+            "note": grant.note,
+            "expires_at": grant.expires_at.isoformat(),
+            "remaining_seconds": rem,
+            "max_size_mb": grant.max_size_mb,
+            "max_total_mb": grant.max_total_mb,
+            "max_files": grant.max_files,
+            "upload_count": grant.upload_count,
+            "uploaded_bytes": grant.uploaded_bytes,
+            "download_count": grant.download_count,
+            "inline_max_bytes": svc.cfg.inline_text_max_bytes,
+        }
+
+    async def space_quick_entry(request: Request) -> Response:
+        """扫码或短链 /k/{key} 一键兑换 Cookie 后 302 回首页，避免地址栏常驻明文 key。"""
+        raw_key = request.path_params.get("key", "")
+        ip = _client_ip(request) or "unknown"
+        grant = await anyio.to_thread.run_sync(svc.store.lookup_space_key, raw_key)
+        if grant is None:
+            allowed, _ = failed_key_limiter.allow(ip)
+            err_code = "rate_limited" if not allowed else "invalid_key"
+            return RedirectResponse(url=f"/?err={err_code}", status_code=302, headers=_no_store_headers())
+        await anyio.to_thread.run_sync(svc.store.touch_grant, grant.id)
+        await anyio.to_thread.run_sync(
+            lambda: svc.store.record_audit(
+                actor_role=ROLE_SPACE,
+                key_id=grant.id,
+                client_ip=ip,
+                action="space_login",
+                target_path=grant.directory or "/",
+                detail="via=quick_link",
+            )
+        )
+        resp = RedirectResponse(url="/", status_code=302, headers=_no_store_headers())
+        _set_space_cookie(resp, request, grant)
+        return resp
+
+    async def space_auth(request: Request) -> Response:
+        ip = _client_ip(request) or "unknown"
+        try:
+            body = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        raw_key = str(body.get("key", "") or "").strip()
+        if not raw_key:
+            return _json_response({"error": "请输入 Share Key"}, 400)
+
+        grant = await anyio.to_thread.run_sync(svc.store.lookup_space_key, raw_key)
+        if grant is None:
+            allowed, retry_after = failed_key_limiter.allow(ip)
+            if not allowed:
+                r429 = _json_response({"error": f"尝试次数过多，请 {retry_after} 秒后再试"}, 429)
+                r429.headers["Retry-After"] = str(retry_after)
+                return r429
+            return _json_response({"error": "读写码无效或已过期"}, 401)
+
+        await anyio.to_thread.run_sync(svc.store.touch_grant, grant.id)
+        await anyio.to_thread.run_sync(
+            lambda: svc.store.record_audit(
+                actor_role=ROLE_SPACE,
+                key_id=grant.id,
+                client_ip=ip,
+                action="space_login",
+                target_path=grant.directory or "/",
+                detail="via=code_input",
+            )
+        )
+        resp = _json_response(_space_session_payload(grant))
+        _set_space_cookie(resp, request, grant)
+        return resp
+
+    async def space_logout(_request: Request) -> Response:
+        resp = _json_response({"ok": True})
+        resp.delete_cookie(key=SPACE_COOKIE_NAME, path="/")
+        return resp
+
+    async def space_session(request: Request) -> Response:
+        hdr_key = request.headers.get("x-rdos-share-key", "").strip()
+        cookie_val = request.cookies.get(SPACE_COOKIE_NAME, "").strip()
+        grant = await anyio.to_thread.run_sync(_lookup_space_from_request_sync, hdr_key, cookie_val)
+        if grant is None:
+            return _json_response({"authenticated": False})
+        return _json_response(_space_session_payload(grant))
+
+    async def space_list(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        path = request.query_params.get("path", "")
+        cont = request.query_params.get("continuation", "")
+        rec = request.query_params.get("recursive", "").lower() in ("1", "true")
+        q = request.query_params.get("q", "")
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: svc.list_files(auth, path, recursive=rec, max_keys=500, cont_token=cont, query=q)
+            )
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+
+        entries = [
+            {
+                "name": e.name,
+                "path": e.path,
+                "is_dir": e.is_dir,
+                "size": e.size,
+                "mtime": e.mtime.isoformat() if e.mtime else None,
+                "preview_kind": "none" if e.is_dir else preview_kind(e.name),
+            }
+            for e in res.entries
+        ]
+        return _json_response(
+            {
+                "path": res.path,
+                "entries": entries,
+                "truncated": res.truncated,
+                "next_token": res.next_token,
+            }
+        )
+
+    async def space_stat(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        key = request.query_params.get("key", "")
+        try:
+            fi = await anyio.to_thread.run_sync(svc.stat_file, auth, key)
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response(
+            {
+                "name": base_name(fi.path),
+                "path": fi.path,
+                "size": fi.size,
+                "etag": fi.etag,
+                "content_type": fi.content_type,
+                "sha256": fi.sha256,
+                "mtime": fi.mtime.isoformat() if fi.mtime else None,
+                "preview_kind": preview_kind(fi.path, fi.content_type),
+            }
+        )
+
+    async def space_mkdir(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        try:
+            b = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        try:
+            created = await anyio.to_thread.run_sync(svc.create_directory, auth, str(b.get("path", "") or ""))
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response({"ok": True, "path": created})
+
+    async def space_upload_plan(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        try:
+            b = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        size_bytes = int(b.get("size_bytes", 0) or 0)
+        part_size_mb = int(b.get("part_size_mb", 0) or 0)
+        # 手机/桌面浏览器超过 64MiB 自动按 16MiB 切片并发直传，支持进度与重试
+        if part_size_mb == 0 and size_bytes > (64 << 20):
+            part_size_mb = 16
+        allow_overwrite = bool(b.get("allow_overwrite", False))
+        on_conflict = str(b.get("on_conflict", "rename") or "rename")
+        args = PlanUploadArgs(
+            directory=str(b.get("directory", "") or ""),
+            filename=str(b.get("filename", "") or ""),
+            size_bytes=size_bytes,
+            expires_minutes=min(int(b.get("expires_minutes", 360) or 360), 1440),
+            part_size_mb=part_size_mb,
+            content_type=str(b.get("content_type", "") or ""),
+            allow_overwrite=allow_overwrite,
+            on_conflict="overwrite" if allow_overwrite else on_conflict,
+            sha256=str(b.get("sha256", "") or ""),
+        )
+        try:
+            plan = await anyio.to_thread.run_sync(svc.plan_upload, auth, args)
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response(
+            {
+                "mode": plan.mode,
+                "path": plan.path,
+                "url": plan.url,
+                "upload_id": plan.upload_id,
+                "part_size": plan.part_size,
+                "part_count": plan.part_count,
+                "part_urls": plan.part_urls,
+                "required_headers": plan.required_headers,
+                "expires_at": plan.expires_at.isoformat(),
+            }
+        )
+
+    async def space_upload_part_urls(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        try:
+            b = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        try:
+            parts = await anyio.to_thread.run_sync(
+                lambda: svc.get_part_urls(
+                    auth,
+                    str(b.get("directory", "") or ""),
+                    str(b.get("filename", "") or ""),
+                    str(b.get("upload_id", "") or ""),
+                    [int(x) for x in (b.get("part_numbers") or [])],
+                    expires_minutes=120,
+                )
+            )
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response({"parts": [{"part": p.part, "url": p.url} for p in parts]})
+
+    async def space_upload_complete(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        try:
+            b = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        etags = b.get("etags")
+        try:
+            fi = await anyio.to_thread.run_sync(
+                lambda: svc.complete_upload(
+                    auth,
+                    str(b.get("directory", "") or ""),
+                    str(b.get("filename", "") or ""),
+                    str(b.get("upload_id", "") or ""),
+                    etags if isinstance(etags, list) and etags else None,
+                )
+            )
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response({"ok": True, "path": fi.path, "size": fi.size, "etag": fi.etag})
+
+    async def space_upload_abort(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        try:
+            b = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        try:
+            await anyio.to_thread.run_sync(
+                svc.abort_upload,
+                auth,
+                str(b.get("directory", "") or ""),
+                str(b.get("filename", "") or ""),
+                str(b.get("upload_id", "") or ""),
+            )
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response({"ok": True})
+
+    async def space_download(request: Request) -> Response:
+        grant, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None or grant is None:
+            return err_resp  # type: ignore[return-value]
+        key = request.query_params.get("key", "")
+        mode = request.query_params.get("mode", "att")
+        try:
+            abs_p = svc.abs_file_path(auth, key)
+            fi = await anyio.to_thread.run_sync(svc.stat_file, auth, key)
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+
+        allowed = await anyio.to_thread.run_sync(svc.store.consume_download, grant.id)
+        if not allowed:
+            return _json_response({"error": "读写码已失效"}, 401)
+
+        fname = base_name(abs_p)
+        disposition = "inline" if (mode == "inline" and is_safe_inline_preview(fname, fi.content_type)) else "attachment"
+        try:
+            url = await anyio.to_thread.run_sync(
+                lambda: svc.os.presign_get(
+                    abs_p,
+                    SHARE_DOWNLOAD_TTL_SECONDS,
+                    content_disposition=content_disposition(fname, disposition),
+                )
+            )
+        except Exception as exc:
+            return _json_response({"error": str(exc)}, 500)
+
+        await anyio.to_thread.run_sync(
+            lambda: svc.store.record_audit(
+                actor_role=ROLE_SPACE,
+                key_id=grant.id,
+                client_ip=auth.client_ip,
+                action="space_download",
+                target_path=abs_p,
+                detail=f"mode={disposition}",
+            )
+        )
+        return RedirectResponse(url=url, status_code=302, headers=_no_store_headers())
+
+    async def space_text_get(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        key = request.query_params.get("key", "")
+        try:
+            content, fi = await anyio.to_thread.run_sync(svc.read_text_file, auth, key)
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response(
+            {
+                "path": fi.path,
+                "name": base_name(fi.path),
+                "size": fi.size,
+                "sha256": fi.sha256,
+                "mtime": fi.mtime.isoformat() if fi.mtime else None,
+                "content": content,
+            }
+        )
+
+    async def space_text_post(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        try:
+            b = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        raw_content = b.get("content")
+        if not isinstance(raw_content, str):
+            return _json_response({"error": "缺少文本内容 content"}, 400)
+        directory = str(b.get("directory", "") or "")
+        filename = str(b.get("filename", "") or "").strip()
+        allow_overwrite = bool(b.get("allow_overwrite", True))
+        ctype = str(b.get("content_type", "text/plain; charset=utf-8") or "text/plain; charset=utf-8")
+        try:
+            fi = await anyio.to_thread.run_sync(
+                lambda: svc.write_text_file(
+                    auth,
+                    directory,
+                    filename,
+                    raw_content,
+                    content_type=ctype,
+                    allow_overwrite=allow_overwrite,
+                )
+            )
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response({"ok": True, "path": fi.path, "size": fi.size, "sha256": fi.sha256})
+
+    async def space_rename(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        try:
+            b = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        src = str(b.get("src", "") or "")
+        dst = str(b.get("dst", "") or "")
+        allow_overwrite = bool(b.get("allow_overwrite", False))
+        try:
+            await anyio.to_thread.run_sync(
+                lambda: svc.move_file(auth, src, dst, allow_overwrite=allow_overwrite)
+            )
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response({"ok": True, "path": dst})
+
+    async def space_copy(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        try:
+            b = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        src = str(b.get("src", "") or "")
+        dst = str(b.get("dst", "") or "")
+        allow_overwrite = bool(b.get("allow_overwrite", False))
+        try:
+            await anyio.to_thread.run_sync(
+                lambda: svc.copy_file(auth, src, dst, allow_overwrite=allow_overwrite)
+            )
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response({"ok": True, "path": dst})
+
+    async def space_delete(request: Request) -> Response:
+        _, auth, err_resp = await _require_space(request)
+        if err_resp is not None or auth is None:
+            return err_resp  # type: ignore[return-value]
+        try:
+            b = (await request.json()) or {}
+        except Exception:
+            return _json_response({"error": "请求体须为 JSON"}, 400)
+        files = [str(x) for x in (b.get("files") or []) if str(x).strip()]
+        dirs = [str(x) for x in (b.get("dirs") or []) if str(x).strip()]
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: svc.batch_delete(auth, files=files, dirs=dirs)
+            )
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        return _json_response({"ok": True, **res})
+
+    # ---------- Web 只读分享页 (/s/{token} & /d/{token} & /api/share/{token}/*) ----------
 
     def _share_grant(token: str) -> Grant | None:
         return svc.store.lookup(KIND_SHARE, token)
@@ -279,12 +757,10 @@ def build_web_routes(svc: Service) -> list[Route]:
         except ServiceError as exc:
             return _json_response({"error": str(exc)}, _status_for_error(exc))
 
-        # 原子校验并递增下载次数
         allowed = await anyio.to_thread.run_sync(svc.store.consume_download, grant.id)
         if not allowed:
             return _json_response({"error": "该分享链接已达到最大下载次数或已失效"}, 410)
 
-        # 安全策略：对 HTML/SVG/JS/XML 等活跃内容强制 attachment，防范自定义域名 Stored XSS
         fname = base_name(abs_p)
         if mode == "inline" and is_safe_inline_preview(fname, fi.content_type):
             disposition = "inline"
@@ -328,7 +804,6 @@ def build_web_routes(svc: Service) -> list[Route]:
         return await _perform_share_download(request, grant, key, mode)
 
     async def direct_short_download(request: Request) -> Response:
-        """单文件可吊销直下短链 /d/{token}；若有提取码且未解锁，跳转到 /s/{token}。"""
         token = request.path_params["token"]
         grant = await anyio.to_thread.run_sync(_share_grant, token)
         if grant is None:
@@ -456,7 +931,6 @@ def build_web_routes(svc: Service) -> list[Route]:
         b = body or {}
         auth = _drop_auth(grant, _client_ip(request))
         size_bytes = int(b.get("size_bytes", 0) or 0)
-        # 浏览器端超过 64MiB 自动切 16MiB 分片以支持进度条和断点重试
         part_size_mb = int(b.get("part_size_mb", 0) or 0)
         if part_size_mb == 0 and size_bytes > (64 << 20):
             part_size_mb = 16
@@ -568,8 +1042,27 @@ def build_web_routes(svc: Service) -> list[Route]:
 
     return [
         Route("/", index, methods=["GET"]),
+        Route("/k/{key:str}", space_quick_entry, methods=["GET"]),
         Route("/healthz", healthz, methods=["GET"]),
         Route("/readyz", readyz, methods=["GET"]),
+        # Space (Send Anywhere Read/Write Workspace)
+        Route("/api/space/auth", space_auth, methods=["POST"]),
+        Route("/api/space/logout", space_logout, methods=["POST"]),
+        Route("/api/space/session", space_session, methods=["GET"]),
+        Route("/api/space/list", space_list, methods=["GET"]),
+        Route("/api/space/stat", space_stat, methods=["GET"]),
+        Route("/api/space/mkdir", space_mkdir, methods=["POST"]),
+        Route("/api/space/upload/plan", space_upload_plan, methods=["POST"]),
+        Route("/api/space/upload/part-urls", space_upload_part_urls, methods=["POST"]),
+        Route("/api/space/upload/complete", space_upload_complete, methods=["POST"]),
+        Route("/api/space/upload/abort", space_upload_abort, methods=["POST"]),
+        Route("/api/space/download", space_download, methods=["GET"]),
+        Route("/api/space/text", space_text_get, methods=["GET"]),
+        Route("/api/space/text", space_text_post, methods=["POST"]),
+        Route("/api/space/rename", space_rename, methods=["POST"]),
+        Route("/api/space/copy", space_copy, methods=["POST"]),
+        Route("/api/space/delete", space_delete, methods=["POST"]),
+        # Legacy/Read-only Share & Drop
         Route("/s/{token:str}", share_page, methods=["GET"]),
         Route("/d/{token:str}", direct_short_download, methods=["GET"]),
         Route("/api/share/{token:str}/unlock", share_unlock, methods=["POST"]),

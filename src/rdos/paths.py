@@ -207,19 +207,71 @@ _SAFE_INLINE_IMAGE_MIMES = frozenset(
 
 def is_safe_inline_preview(filename: str, content_type: str = "") -> bool:
     """判断文件是否允许 inline 预览；活跃脚本/HTML/SVG 强制退回 attachment 下载。"""
+    return preview_kind(filename, content_type) != "none"
+
+
+_TEXT_PREVIEW_EXTS = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".markdown",
+        ".json",
+        ".jsonl",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".env",
+        ".csv",
+        ".tsv",
+        ".log",
+        ".py",
+        ".go",
+        ".rs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".java",
+        ".kt",
+        ".swift",
+        ".sh",
+        ".zsh",
+        ".bash",
+        ".sql",
+        ".css",
+    }
+)
+
+
+def preview_kind(filename: str, content_type: str = "") -> str:
+    """返回安全预览类别：image | video | audio | pdf | text | none（HTML/SVG/JS/XML 一律返回 none）。"""
     _, ext = os.path.splitext(filename.lower())
     if ext in _UNSAFE_INLINE_EXTS:
-        return False
+        return "none"
 
     mime = (content_type or "").split(";", 1)[0].strip().lower()
     if not mime or mime == "application/octet-stream":
         guessed, _ = mimetypes.guess_type(filename)
         mime = (guessed or "").lower()
 
-    if not mime:
-        return False
     if "html" in mime or "svg" in mime or "javascript" in mime or "xml" in mime:
-        return False
+        return "none"
     if mime in _SAFE_INLINE_IMAGE_MIMES:
-        return True
-    return any(mime.startswith(prefix) for prefix in _SAFE_INLINE_MIME_PREFIXES)
+        return "image"
+    if mime.startswith("video/"):
+        return "video"
+    if mime.startswith("audio/"):
+        return "audio"
+    if mime == "application/pdf":
+        return "pdf"
+    if mime.startswith("text/plain") or mime.startswith("text/markdown") or mime.startswith("text/csv") or mime == "application/json":
+        return "text"
+    if ext in _TEXT_PREVIEW_EXTS and not mime:
+        return "text"
+    return "none"

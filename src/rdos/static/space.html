@@ -1,0 +1,1926 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="rDOS 快传">
+<meta name="theme-color" content="#f5f6f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%232563eb'/%3E%3Cpath d='M20 28l12-12 12 12M32 16v26M18 46h28' fill='none' stroke='%23fff' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'%3E%3Crect width='180' height='180' rx='40' fill='%232563eb'/%3E%3Cpath d='M56 78l34-34 34 34M90 44v74M50 132h80' fill='none' stroke='%23fff' stroke-width='14' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<title>rDOS 快传空间</title>
+<style>
+:root {
+  --bg: #f5f6f8;
+  --surface: #ffffff;
+  --surface-2: #eef1f5;
+  --chrome: rgba(245, 246, 248, 0.78);
+  --dock: rgba(255, 255, 255, 0.86);
+  --text: #111418;
+  --muted: #667085;
+  --border: rgba(17, 20, 24, 0.09);
+  --accent: #2563eb;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(37, 99, 235, 0.11);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --ok: #059669;
+  --warn: #d97706;
+  --scrim: rgba(15, 23, 42, 0.42);
+  --shadow-lg: 0 18px 48px rgba(15, 23, 42, 0.14);
+  --shadow-dock: 0 8px 30px rgba(15, 23, 42, 0.12);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-sheet: cubic-bezier(0.32, 0.72, 0, 1);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-2: #21262d;
+    --chrome: rgba(13, 17, 23, 0.8);
+    --dock: rgba(22, 27, 34, 0.88);
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --border: rgba(240, 246, 252, 0.11);
+    --accent: #3b82f6;
+    --accent-fg: #ffffff;
+    --accent-soft: rgba(59, 130, 246, 0.16);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.15);
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --scrim: rgba(0, 0, 0, 0.62);
+    --shadow-lg: 0 20px 56px rgba(0, 0, 0, 0.5);
+    --shadow-dock: 0 10px 34px rgba(0, 0, 0, 0.45);
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root { --chrome: var(--surface); --dock: var(--surface); }
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body {
+  margin: 0; padding: 0; min-height: 100dvh;
+  background: var(--bg); color: var(--text);
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  overscroll-behavior-y: none;
+}
+button, input, textarea, select, a {
+  font-family: inherit;
+  touch-action: manipulation;
+}
+/* 强制 >=16px 防止 iOS Safari 聚焦输入框自动放大视口 */
+input, textarea, select {
+  font-size: 16px;
+  color: var(--text);
+}
+
+/* 通用触感按钮 */
+.press {
+  transition: transform 130ms var(--ease-out), background-color 150ms ease, opacity 150ms ease;
+  user-select: none;
+}
+.press:active:not(:disabled) { transform: scale(0.965); }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border: 1px solid var(--border); border-radius: 11px;
+  background: var(--surface); color: var(--text);
+  padding: 9px 14px; font-size: 14px; font-weight: 500;
+  cursor: pointer; text-decoration: none; white-space: nowrap;
+}
+.btn.primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; font-weight: 600; }
+.btn.soft { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.btn.danger { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--muted); padding: 7px 10px; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover:not(:disabled) { filter: brightness(0.97); }
+  .row-item:hover { background: var(--surface-2); }
+  .grid-card:hover { transform: translateY(-1px); }
+}
+
+/* 顶部轻提示 Toast */
+#toast {
+  position: fixed; left: 50%; top: calc(14px + env(safe-area-inset-top, 0px));
+  transform: translate(-50%, -140%); opacity: 0; z-index: 90;
+  background: var(--text); color: var(--bg);
+  padding: 9px 16px; border-radius: 999px; font-size: 13.5px; font-weight: 500;
+  box-shadow: var(--shadow-dock); pointer-events: none; max-width: calc(100vw - 32px);
+  text-align: center; word-break: break-word;
+  transition: transform 220ms var(--ease-out), opacity 180ms ease;
+}
+#toast.show { transform: translate(-50%, 0); opacity: 1; }
+#toast.err { background: var(--danger); color: #fff; }
+
+/* ==================== 1. Send Anywhere 入场页 ==================== */
+#gateView {
+  min-height: 100dvh; display: flex; flex-direction: column;
+  align-items: center; justify-content: center;
+  padding: calc(24px + env(safe-area-inset-top, 0px)) 18px calc(32px + env(safe-area-inset-bottom, 0px));
+}
+.gate-card {
+  width: 100%; max-width: 410px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 24px; padding: 28px 22px 24px;
+  box-shadow: var(--shadow-lg);
+}
+.brand-row { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+.brand-icon {
+  width: 44px; height: 44px; border-radius: 13px; background: var(--accent);
+  display: grid; place-items: center; color: #fff; flex-shrink: 0;
+}
+.brand-title { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; margin: 0; line-height: 1.2; }
+.brand-sub { font-size: 13px; color: var(--muted); margin: 2px 0 0; }
+.code-box {
+  position: relative; display: flex; align-items: center;
+  background: var(--surface-2); border: 1.5px solid transparent;
+  border-radius: 16px; padding: 6px 8px 6px 14px;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.code-box:focus-within { border-color: var(--accent); background: var(--surface); }
+#keyInput {
+  flex: 1; width: 100%; min-width: 0; border: none; outline: none; background: transparent;
+  font-size: 26px; font-weight: 700; letter-spacing: 0.12em;
+  font-variant-numeric: tabular-nums; padding: 8px 0;
+}
+#keyInput.alpha-mode { font-size: 20px; letter-spacing: 0.04em; }
+#keyInput::placeholder { font-size: 16px; font-weight: 400; letter-spacing: 0; color: var(--muted); opacity: 0.7; }
+.code-tools { display: flex; gap: 4px; flex-shrink: 0; }
+.chip-btn {
+  border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+  border-radius: 9px; padding: 6px 9px; font-size: 12px; font-weight: 600; cursor: pointer;
+}
+.chip-btn.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.gate-submit {
+  width: 100%; margin-top: 14px; padding: 13px 18px;
+  border-radius: 14px; font-size: 16px;
+}
+.gate-hint {
+  margin-top: 16px; font-size: 12.5px; color: var(--muted);
+  text-align: center; line-height: 1.55;
+}
+
+/* ==================== 2. 空间主工作台 ==================== */
+#spaceView {
+  display: none; min-height: 100dvh;
+  padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+}
+.top-chrome {
+  position: sticky; top: 0; z-index: 30;
+  background: var(--chrome);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  backdrop-filter: blur(20px) saturate(180%);
+  border-bottom: 1px solid var(--border);
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
+}
+.top-inner { max-width: 960px; margin: 0 auto; }
+.status-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.space-pill {
+  display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 999px; padding: 5px 11px; font-size: 12.5px; font-weight: 600;
+  cursor: pointer;
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+.dot.warn { background: var(--warn); }
+.ttl-txt { color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
+.top-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+
+.nav-row {
+  display: flex; align-items: center; gap: 8px; margin-top: 9px; flex-wrap: wrap;
+}
+.crumbs {
+  flex: 1; min-width: 160px; display: flex; align-items: center; gap: 4px;
+  overflow-x: auto; scrollbar-width: none; white-space: nowrap; padding: 2px 0;
+}
+.crumbs::-webkit-scrollbar { display: none; }
+.crumb {
+  padding: 4px 8px; border-radius: 8px; font-size: 14px; color: var(--accent);
+  cursor: pointer; font-weight: 500;
+}
+.crumb.cur { color: var(--text); font-weight: 600; cursor: default; }
+.crumb-sep { color: var(--muted); font-size: 13px; }
+
+.filter-row {
+  display: flex; align-items: center; gap: 7px; width: 100%; margin-top: 6px;
+}
+.search-wrap {
+  flex: 1; position: relative; display: flex; align-items: center;
+}
+#searchInput {
+  width: 100%; border: 1px solid var(--border); background: var(--surface);
+  border-radius: 10px; padding: 7px 11px; font-size: 16px; outline: none;
+}
+#searchInput:focus { border-color: var(--accent); }
+.seg-btn {
+  border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  border-radius: 10px; padding: 7px 10px; font-size: 13px; font-weight: 500; cursor: pointer;
+}
+.seg-btn.active { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+/* 内容列表与相册网格 */
+.main-wrap { max-width: 960px; margin: 12px auto 0; padding: 0 12px; }
+.list-card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 16px; overflow: hidden;
+}
+.row-item {
+  display: flex; align-items: center; gap: 12px;
+  padding: 11px 13px; border-bottom: 1px solid var(--border);
+  cursor: pointer; transition: background-color 120ms ease;
+}
+.row-item:last-child { border-bottom: none; }
+.row-item:active { background: var(--surface-2); }
+.chk {
+  width: 22px; height: 22px; border-radius: 50%;
+  border: 1.8px solid var(--muted); display: none; place-items: center;
+  flex-shrink: 0; color: #fff; font-size: 13px;
+}
+.selecting .chk { display: grid; }
+.row-item.selected .chk, .grid-card.selected .chk {
+  background: var(--accent); border-color: var(--accent);
+}
+.ico {
+  width: 42px; height: 42px; border-radius: 11px; background: var(--surface-2);
+  display: grid; place-items: center; flex-shrink: 0; overflow: hidden;
+  font-size: 12px; font-weight: 700; color: var(--accent);
+}
+.ico.dir { background: var(--accent-soft); color: var(--accent); }
+.ico img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.item-main { flex: 1; min-width: 0; }
+.item-title {
+  font-size: 15px; font-weight: 500; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.item-sub {
+  font-size: 12.5px; color: var(--muted); margin-top: 1px;
+  font-variant-numeric: tabular-nums;
+}
+.more-dots {
+  width: 36px; height: 36px; border-radius: 10px; border: none;
+  background: transparent; color: var(--muted); font-size: 18px;
+  display: grid; place-items: center; cursor: pointer; flex-shrink: 0;
+}
+.selecting .more-dots { display: none; }
+
+/* 网格相册视图 */
+.grid-wrap {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+}
+@media (min-width: 640px) { .grid-wrap { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.grid-card {
+  position: relative; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 15px; overflow: hidden; cursor: pointer;
+  transition: transform 150ms var(--ease-out);
+}
+.grid-card:active { transform: scale(0.975); }
+.grid-thumb {
+  aspect-ratio: 1 / 1; background: var(--surface-2);
+  display: grid; place-items: center; overflow: hidden; color: var(--accent);
+  font-weight: 700; font-size: 15px;
+}
+.grid-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.grid-meta { padding: 8px 10px; }
+.grid-card .chk { position: absolute; top: 8px; left: 8px; background: rgba(0,0,0,0.35); border-color: #fff; }
+.grid-more {
+  position: absolute; top: 6px; right: 6px; width: 30px; height: 30px;
+  border-radius: 999px; border: none; background: rgba(0,0,0,0.42); color: #fff;
+  display: grid; place-items: center; cursor: pointer;
+}
+.selecting .grid-more { display: none; }
+
+.empty-box {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+  padding: 48px 20px; text-align: center; color: var(--muted);
+}
+.load-more {
+  width: 100%; margin-top: 10px; padding: 11px; border-radius: 12px;
+}
+
+/* 浮动上传进度胶囊 */
+#uploadPill {
+  position: fixed; left: 50%; bottom: calc(82px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%); z-index: 35; display: none;
+  align-items: center; gap: 10px;
+  background: var(--text); color: var(--bg);
+  padding: 8px 15px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  box-shadow: var(--shadow-dock); cursor: pointer; font-variant-numeric: tabular-nums;
+}
+
+/* 拇指友好的底部悬浮操作坞 */
+.bottom-dock {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 32;
+  padding: 8px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+  pointer-events: none;
+}
+.dock-bar {
+  max-width: 560px; margin: 0 auto; pointer-events: auto;
+  background: var(--dock);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--border); border-radius: 20px;
+  padding: 6px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
+  box-shadow: var(--shadow-dock);
+}
+.dock-btn {
+  border: none; background: transparent; color: var(--text);
+  border-radius: 14px; padding: 7px 4px; cursor: pointer;
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  font-size: 11.5px; font-weight: 600;
+}
+.dock-btn svg { width: 22px; height: 22px; color: var(--accent); }
+.dock-btn.danger svg, .dock-btn.danger { color: var(--danger); }
+
+/* ==================== 3. iOS 风格可拖拽底部抽屉 (Sheets) ==================== */
+.scrim {
+  position: fixed; inset: 0; z-index: 60; background: var(--scrim);
+  opacity: 0; pointer-events: none;
+  transition: opacity 220ms var(--ease-out);
+  display: flex; align-items: flex-end; justify-content: center;
+}
+.scrim.open { opacity: 1; pointer-events: auto; }
+.sheet {
+  width: 100%; max-width: 620px; max-height: 90dvh;
+  background: var(--surface);
+  border-radius: 22px 22px 0 0;
+  padding: 8px 18px calc(18px + env(safe-area-inset-bottom, 0px));
+  box-shadow: var(--shadow-lg);
+  display: flex; flex-direction: column;
+  transform: translateY(102%);
+  transition: transform 280ms var(--ease-sheet);
+  will-change: transform;
+}
+.scrim.open .sheet { transform: translateY(0); }
+@media (min-width: 700px) {
+  .scrim { align-items: center; padding: 20px; }
+  .sheet { border-radius: 22px; padding-bottom: 20px; max-height: 85dvh; }
+}
+.sheet-handle-area {
+  padding: 6px 0 10px; cursor: grab; touch-action: none;
+  display: flex; justify-content: center;
+}
+.sheet-handle { width: 38px; height: 5px; border-radius: 99px; background: var(--border); }
+.sheet-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin-bottom: 12px;
+}
+.sheet-title { font-size: 16px; font-weight: 700; word-break: break-all; margin: 0; }
+.sheet-body { overflow-y: auto; -webkit-overflow-scrolling: touch; flex: 1; }
+
+/* 操作菜单列表 */
+.act-list { display: flex; flex-direction: column; gap: 6px; }
+.act-item {
+  width: 100%; text-align: left; border: 1px solid var(--border);
+  background: var(--surface-2); color: var(--text);
+  padding: 13px 15px; border-radius: 13px; font-size: 15px; font-weight: 500;
+  display: flex; align-items: center; justify-content: space-between; cursor: pointer;
+}
+.act-item.danger { color: var(--danger); background: var(--danger-soft); border-color: transparent; }
+
+/* 预览容器 */
+.preview-stage {
+  background: var(--surface-2); border-radius: 14px; overflow: hidden;
+  display: grid; place-items: center; min-height: 200px; max-height: 58dvh;
+}
+.preview-stage img { max-width: 100%; max-height: 58dvh; object-fit: contain; display: block; }
+.preview-stage video { width: 100%; max-height: 58dvh; background: #000; display: block; }
+.preview-stage audio { width: 92%; margin: 28px 0; }
+.text-editor {
+  width: 100%; min-height: 240px; max-height: 52dvh; resize: vertical;
+  border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2);
+  padding: 12px; font-family: var(--mono); font-size: 16px; line-height: 1.5; outline: none;
+}
+.text-editor:focus { border-color: var(--accent); background: var(--surface); }
+
+/* 上传队列条目 */
+.up-item {
+  border: 1px solid var(--border); border-radius: 12px; padding: 11px 13px; margin-bottom: 8px;
+}
+.up-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13.5px; }
+.up-name { font-weight: 500; word-break: break-all; }
+.up-bar { height: 6px; border-radius: 99px; background: var(--surface-2); margin-top: 7px; overflow: hidden; }
+.up-fill { height: 100%; width: 0%; background: var(--accent); transition: width 120ms linear; }
+
+/* 桌面端全局拖拽遮罩 */
+#dropVeil {
+  position: fixed; inset: 12px; z-index: 85; border-radius: 22px;
+  border: 3px dashed var(--accent); background: var(--accent-soft);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+  display: none; place-items: center; pointer-events: none;
+  font-size: 18px; font-weight: 700; color: var(--accent);
+}
+#dropVeil.show { display: grid; }
+
+@media (prefers-reduced-motion: reduce) {
+  .press, .sheet, #toast, .grid-card { transition: opacity 150ms ease !important; transform: none !important; }
+  #toast { left: 16px; right: 16px; }
+}
+</style>
+</head>
+<body>
+
+<div id="toast"></div>
+<div id="dropVeil">松开手指/鼠标即可直传到当前目录</div>
+
+<!-- 隐藏文件选择器：区分「任意文件」与「手机相册照片/视频」 -->
+<input id="filePicker" type="file" multiple style="display:none">
+<input id="mediaPicker" type="file" accept="image/*,video/*" multiple style="display:none">
+
+<!-- ==================== 1. 入场输入 Share Key ==================== -->
+<main id="gateView">
+  <div class="gate-card">
+    <div class="brand-row">
+      <div class="brand-icon" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10l5-5 5 5"/><path d="M12 5v11"/><path d="M5 19h14"/></svg>
+      </div>
+      <div>
+        <h1 class="brand-title">rDOS 快传空间</h1>
+        <p class="brand-sub">输入读写码，跨 iOS · Android · 电脑直传读写</p>
+      </div>
+    </div>
+
+    <form id="gateForm" autocomplete="off">
+      <div class="code-box">
+        <input id="keyInput" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="28" placeholder="输入 6 位数字或短码" required>
+        <div class="code-tools">
+          <button type="button" class="chip-btn press" id="pasteKeyBtn" title="粘贴">粘贴</button>
+          <button type="button" class="chip-btn press" id="kbdModeBtn" title="切换数字/字母键盘">ABC</button>
+        </div>
+      </div>
+      <button type="submit" class="btn primary press gate-submit" id="gateBtn">进入空间</button>
+    </form>
+
+    <p class="gate-hint">所有文件直连对象存储高速传输，不经服务器中转。<br>连接在有效期内自动保持，可随时安全退出。</p>
+  </div>
+</main>
+
+<!-- ==================== 2. 读写空间工作台 ==================== -->
+<section id="spaceView">
+  <header class="top-chrome">
+    <div class="top-inner">
+      <div class="status-bar">
+        <button type="button" class="space-pill press" id="spaceInfoBtn" title="查看空间详情与快传码">
+          <span class="dot" id="ttlDot"></span>
+          <span id="rootBadge" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:140px">空间</span>
+          <span class="ttl-txt" id="ttlBadge">--</span>
+        </button>
+        <div class="top-actions">
+          <button type="button" class="btn ghost press" id="selectToggleBtn">多选</button>
+          <button type="button" class="btn ghost press" id="refreshBtn" title="刷新">刷新</button>
+          <button type="button" class="btn ghost press" id="logoutBtn">退出</button>
+        </div>
+      </div>
+
+      <div class="nav-row">
+        <nav class="crumbs" id="crumbs"></nav>
+      </div>
+
+      <div class="filter-row">
+        <div class="search-wrap">
+          <input id="searchInput" type="search" placeholder="搜索当前目录…" autocomplete="off">
+        </div>
+        <button type="button" class="seg-btn press" id="sortBtn" title="切换排序">时间↓</button>
+        <button type="button" class="seg-btn press" id="viewBtn" title="切换列表/网格视图">网格</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="main-wrap" id="contentWrap">
+    <div id="itemsHost"></div>
+    <button type="button" class="btn press load-more" id="moreBtn" style="display:none">加载更多</button>
+  </div>
+
+  <!-- 悬浮上传状态胶囊 -->
+  <div id="uploadPill" class="press">
+    <span id="uploadPillTxt">上传中…</span>
+  </div>
+
+  <!-- 底部拇指操作坞（常规模式 / 多选批量模式自动切换） -->
+  <div class="bottom-dock">
+    <div class="dock-bar" id="normalDock">
+      <button type="button" class="dock-btn press" id="btnPickFile">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9 15 12 12 15 15"/></svg>
+        <span>传文件</span>
+      </button>
+      <button type="button" class="dock-btn press" id="btnPickMedia">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+        <span>照片/视频</span>
+      </button>
+      <button type="button" class="dock-btn press" id="btnQuickText">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+        <span>快贴文字</span>
+      </button>
+      <button type="button" class="dock-btn press" id="btnMkdir">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+        <span>新建目录</span>
+      </button>
+    </div>
+
+    <div class="dock-bar" id="batchDock" style="display:none">
+      <button type="button" class="dock-btn press" id="btnSelectAll">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+        <span id="selAllTxt">全选</span>
+      </button>
+      <button type="button" class="dock-btn press" id="btnBatchDl">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span>下载选中</span>
+      </button>
+      <button type="button" class="dock-btn press" id="btnBatchMove">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M13 6l6 6-6 6"/></svg>
+        <span>移动到</span>
+      </button>
+      <button type="button" class="dock-btn danger press" id="btnBatchDel">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+        <span id="delCountTxt">删除</span>
+      </button>
+    </div>
+  </div>
+</section>
+
+<!-- ==================== 3. 底部抽屉集合 ==================== -->
+
+<!-- 3a. 预览与文本在线编辑抽屉 -->
+<div class="scrim" id="previewScrim">
+  <div class="sheet" data-sheet>
+    <div class="sheet-handle-area" data-drag><div class="sheet-handle"></div></div>
+    <div class="sheet-head">
+      <h2 class="sheet-title" id="pvTitle">预览</h2>
+      <button type="button" class="btn ghost press" data-close="previewScrim">关闭</button>
+    </div>
+    <div class="sheet-body">
+      <div id="pvBody"></div>
+      <div id="pvMeta" style="font-size:12.5px;color:var(--muted);margin-top:10px;word-break:break-all"></div>
+      <div id="pvActions" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px"></div>
+    </div>
+  </div>
+</div>
+
+<!-- 3b. 单项更多操作抽屉 -->
+<div class="scrim" id="actionScrim">
+  <div class="sheet" data-sheet>
+    <div class="sheet-handle-area" data-drag><div class="sheet-handle"></div></div>
+    <div class="sheet-head">
+      <h2 class="sheet-title" id="actTitle">操作</h2>
+      <button type="button" class="btn ghost press" data-close="actionScrim">取消</button>
+    </div>
+    <div class="sheet-body">
+      <div class="act-list" id="actList"></div>
+    </div>
+  </div>
+</div>
+
+<!-- 3c. 快贴文字 / 剪贴板发笔记抽屉 -->
+<div class="scrim" id="textScrim">
+  <div class="sheet" data-sheet>
+    <div class="sheet-handle-area" data-drag><div class="sheet-handle"></div></div>
+    <div class="sheet-head">
+      <h2 class="sheet-title" id="txtSheetTitle">快贴文字 / 发链接</h2>
+      <button type="button" class="btn ghost press" data-close="textScrim">关闭</button>
+    </div>
+    <div class="sheet-body">
+      <div style="display:flex;gap:8px;margin-bottom:10px">
+        <input id="txtFilename" type="text" placeholder="文件名（如 note.txt）" style="flex:1;border:1px solid var(--border);background:var(--surface-2);border-radius:10px;padding:9px 11px;outline:none">
+        <button type="button" class="btn soft press" id="pasteBodyBtn">粘贴剪贴板</button>
+      </div>
+      <textarea class="text-editor" id="txtContent" placeholder="在此输入或粘贴文字、网址、配置片段…"></textarea>
+      <div style="display:flex;gap:10px;margin-top:12px">
+        <button type="button" class="btn primary press" id="saveTxtBtn" style="flex:1;padding:12px">保存到当前目录</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 3d. 通用输入/确认抽屉（新建目录 / 重命名 / 移动 / 删除确认 / 空间信息） -->
+<div class="scrim" id="dialogScrim">
+  <div class="sheet" data-sheet>
+    <div class="sheet-handle-area" data-drag><div class="sheet-handle"></div></div>
+    <div class="sheet-head">
+      <h2 class="sheet-title" id="dlgTitle">提示</h2>
+      <button type="button" class="btn ghost press" data-close="dialogScrim">取消</button>
+    </div>
+    <div class="sheet-body" id="dlgBody"></div>
+  </div>
+</div>
+
+<!-- 3e. 上传任务队列抽屉 -->
+<div class="scrim" id="uploadScrim">
+  <div class="sheet" data-sheet>
+    <div class="sheet-handle-area" data-drag><div class="sheet-handle"></div></div>
+    <div class="sheet-head">
+      <h2 class="sheet-title">传输队列</h2>
+      <button type="button" class="btn ghost press" data-close="uploadScrim">收起</button>
+    </div>
+    <div class="sheet-body">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;font-size:13px;color:var(--muted)">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="overwriteToggle"> 同名文件直接覆盖（默认自动重命名防连拍丢失）
+        </label>
+        <button type="button" class="btn ghost press" id="clearDoneBtn" style="padding:4px 8px;font-size:12px">清理已完成</button>
+      </div>
+      <div id="uploadList"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var state = {
+    session: null,
+    path: "",
+    rows: [],
+    cont: null,
+    loading: false,
+    reqSeq: 0,
+    ctrl: null,
+    sortBy: "mtime", // mtime | name | size
+    sortAsc: false,
+    view: "list",    // list | grid
+    selecting: false,
+    selected: {},    // path -> entry
+    uploads: [],
+    wakeLock: null,
+    ttlTimer: null
+  };
+
+  /* -------------------- 工具函数 -------------------- */
+  function fmtSize(n) {
+    if (n == null || n < 0) return "-";
+    if (n < 1024) return n + " B";
+    var u = ["B", "KiB", "MiB", "GiB", "TiB"], f = n, i = 0;
+    while (f >= 1024 && i < u.length - 1) { f /= 1024; i++; }
+    return f.toFixed(1) + " " + u[i];
+  }
+  function fmtTime(iso) {
+    if (!iso) return "-";
+    var d = new Date(iso);
+    if (isNaN(d)) return "-";
+    var p = function (x) { return (x < 10 ? "0" : "") + x; };
+    return (d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+  function fmtTTL(sec) {
+    if (sec <= 0) return "已过期";
+    if (sec < 60) return sec + "s";
+    var m = Math.floor(sec / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+    if (d > 0) return d + "天" + (h % 24) + "h";
+    if (h > 0) return h + "h " + (m % 60) + "m";
+    return m + "m";
+  }
+  function dlURL(key, mode) {
+    return "/api/space/download?key=" + encodeURIComponent(key) + "&mode=" + (mode || "att");
+  }
+  function joinRel(dir, name) { return dir ? (dir + "/" + name) : name; }
+  function dirOf(p) { var i = p.lastIndexOf("/"); return i >= 0 ? p.slice(0, i) : ""; }
+
+  var toastTimer = null;
+  function toast(msg, isErr) {
+    var el = $("toast");
+    el.textContent = msg;
+    el.className = isErr ? "show err" : "show";
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.className = ""; }, isErr ? 3400 : 2100);
+  }
+
+  async function apiJSON(url, opts) {
+    var r = await fetch(url, opts || {});
+    var j = {};
+    try { j = await r.json(); } catch (_) {}
+    if (r.status === 401 && state.session) {
+      enterGate("读写码已过期或被吊销，请重新输入");
+      throw new Error(j.error || "未授权");
+    }
+    if (!r.ok) throw new Error(j.error || ("请求失败 (" + r.status + ")"));
+    return j;
+  }
+
+  async function copyText(text, okMsg) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(okMsg || "已复制到剪贴板");
+    } catch (_) {
+      var ta = document.createElement("textarea");
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); toast(okMsg || "已复制"); } catch (e) { toast("复制失败，请手动长按复制", true); }
+      document.body.removeChild(ta);
+    }
+  }
+
+  /* -------------------- iOS 风格可拖拽抽屉 (1:1 跟随 + 速度投射关闭) -------------------- */
+  function openSheet(id) { $(id).classList.add("open"); }
+  function closeSheet(id) {
+    var sc = $(id);
+    if (!sc) return;
+    sc.classList.remove("open");
+    var sh = sc.querySelector("[data-sheet]");
+    if (sh) sh.style.transform = "";
+    if (id === "previewScrim") {
+      // 停止音视频播放释放移动端解码器
+      $("pvBody").innerHTML = "";
+    }
+  }
+  document.querySelectorAll("[data-close]").forEach(function (btn) {
+    btn.addEventListener("click", function () { closeSheet(btn.getAttribute("data-close")); });
+  });
+  document.querySelectorAll(".scrim").forEach(function (sc) {
+    sc.addEventListener("click", function (ev) { if (ev.target === sc) closeSheet(sc.id); });
+    var sh = sc.querySelector("[data-sheet]");
+    var handle = sc.querySelector("[data-drag]");
+    if (!sh || !handle) return;
+    var dragging = false, startY = 0, lastY = 0, lastT = 0, vel = 0, pid = null;
+    handle.addEventListener("pointerdown", function (ev) {
+      if (dragging) return;
+      dragging = true; pid = ev.pointerId;
+      handle.setPointerCapture(pid);
+      startY = lastY = ev.clientY; lastT = performance.now(); vel = 0;
+      sh.style.transition = "none";
+    });
+    handle.addEventListener("pointermove", function (ev) {
+      if (!dragging || ev.pointerId !== pid) return;
+      var now = performance.now(), dy = ev.clientY - startY;
+      var dt = Math.max(1, now - lastT);
+      vel = (ev.clientY - lastY) / dt;
+      lastY = ev.clientY; lastT = now;
+      if (dy < 0) {
+        // 向上拖拽施加阻尼橡皮筋效果
+        var over = -dy, h = sh.offsetHeight || 400;
+        dy = -((over * h * 0.35) / (h + 0.35 * over));
+      }
+      sh.style.transform = "translateY(" + dy.toFixed(1) + "px)";
+    });
+    function endDrag(ev) {
+      if (!dragging || ev.pointerId !== pid) return;
+      dragging = false;
+      sh.style.transition = "";
+      var dy = ev.clientY - startY;
+      if (dy > (sh.offsetHeight * 0.28) || vel > 0.14) {
+        closeSheet(sc.id);
+      } else {
+        sh.style.transform = "";
+      }
+    }
+    handle.addEventListener("pointerup", endDrag);
+    handle.addEventListener("pointercancel", endDrag);
+  });
+
+  /* -------------------- 1. 入场鉴权与倒计时 -------------------- */
+  var numericMode = true;
+  var keyInput = $("keyInput");
+
+  function syncKeyModeUI() {
+    keyInput.setAttribute("inputmode", numericMode ? "numeric" : "text");
+    keyInput.classList.toggle("alpha-mode", !numericMode);
+    $("kbdModeBtn").classList.toggle("active", !numericMode);
+    $("kbdModeBtn").textContent = numericMode ? "ABC" : "123";
+  }
+
+  $("kbdModeBtn").addEventListener("click", function () {
+    numericMode = !numericMode;
+    syncKeyModeUI();
+    keyInput.focus();
+  });
+
+  $("pasteKeyBtn").addEventListener("click", async function () {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      keyInput.focus(); toast("请长按输入框粘贴"); return;
+    }
+    try {
+      var t = (await navigator.clipboard.readText()).trim();
+      if (!t) return;
+      if (/[^0-9\s-]/.test(t)) { numericMode = false; syncKeyModeUI(); }
+      keyInput.value = t;
+      submitKey(t);
+    } catch (_) {
+      keyInput.focus(); toast("请点击输入框粘贴");
+    }
+  });
+
+  keyInput.addEventListener("input", function () {
+    var v = keyInput.value;
+    if (/[a-zA-Z]/.test(v) && numericMode) {
+      numericMode = false; syncKeyModeUI();
+    }
+    if (numericMode) {
+      var digits = v.replace(/\D/g, "").slice(0, 6);
+      keyInput.value = digits.length > 3 ? (digits.slice(0, 3) + " " + digits.slice(3)) : digits;
+      if (digits.length === 6) submitKey(digits);
+    }
+  });
+
+  $("gateForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    submitKey(keyInput.value);
+  });
+
+  var authBusy = false;
+  async function submitKey(raw) {
+    var clean = (raw || "").trim();
+    if (!clean || authBusy) return;
+    authBusy = true;
+    $("gateBtn").disabled = true;
+    $("gateBtn").textContent = "连接中…";
+    try {
+      var sess = await apiJSON("/api/space/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: clean })
+      });
+      try { sessionStorage.setItem("rdos_last_plain_key", clean.replace(/[\s-]+/g, "").toLowerCase()); } catch (_) {}
+      keyInput.blur();
+      enterSpace(sess);
+    } catch (err) {
+      toast(err.message || "读写码无效", true);
+    } finally {
+      authBusy = false;
+      $("gateBtn").disabled = false;
+      $("gateBtn").textContent = "进入空间";
+    }
+  }
+
+  function enterGate(msg) {
+    clearInterval(state.ttlTimer);
+    state.session = null;
+    $("spaceView").style.display = "none";
+    $("gateView").style.display = "flex";
+    if (msg) toast(msg, true);
+  }
+
+  function enterSpace(sess) {
+    state.session = sess;
+    $("gateView").style.display = "none";
+    $("spaceView").style.display = "block";
+    $("rootBadge").textContent = sess.note || (sess.root ? ("/" + sess.root) : "根空间");
+    startTTLCountdown(sess.expires_at);
+
+    var qs = new URLSearchParams(location.search).get("path") || "";
+    var initPath = (qs && qs.indexOf("..") < 0 && qs.charAt(0) !== "/" && qs.indexOf("//") < 0) ? qs.replace(/\/$/, "") : "";
+    navigateTo(initPath, false);
+  }
+
+  function startTTLCountdown(expiresIso) {
+    clearInterval(state.ttlTimer);
+    var expMs = new Date(expiresIso).getTime();
+    function tick() {
+      var rem = Math.max(0, Math.floor((expMs - Date.now()) / 1000));
+      $("ttlBadge").textContent = fmtTTL(rem);
+      $("ttlDot").className = rem < 900 ? "dot warn" : "dot";
+      if (rem <= 0) enterGate("当前空间读写码已到期");
+    }
+    tick();
+    state.ttlTimer = setInterval(tick, 15000);
+  }
+
+  $("logoutBtn").addEventListener("click", async function () {
+    try { await fetch("/api/space/logout", { method: "POST" }); } catch (_) {}
+    try { sessionStorage.removeItem("rdos_last_plain_key"); } catch (_) {}
+    history.replaceState(null, "", "/");
+    keyInput.value = "";
+    enterGate();
+  });
+
+  $("spaceInfoBtn").addEventListener("click", function () {
+    var s = state.session;
+    if (!s) return;
+    var plain = "";
+    try { plain = sessionStorage.getItem("rdos_last_plain_key") || ""; } catch (_) {}
+    var dispCode = plain
+      ? ((plain.length === 6 && /^\d+$/.test(plain)) ? (plain.slice(0, 3) + " " + plain.slice(3)) : plain)
+      : (s.key_hint || s.id);
+    var quickLink = plain ? (location.origin + "/k/" + encodeURIComponent(plain)) : location.origin + "/";
+
+    $("dlgTitle").textContent = "空间连接信息";
+    var wrap = $("dlgBody");
+    wrap.innerHTML = "";
+
+    var card = document.createElement("div");
+    card.style.cssText = "background:var(--surface-2);border-radius:14px;padding:16px;text-align:center;margin-bottom:12px";
+    var codeEl = document.createElement("div");
+    codeEl.style.cssText = "font-size:30px;font-weight:800;letter-spacing:0.1em;color:var(--accent);font-variant-numeric:tabular-nums";
+    codeEl.textContent = dispCode;
+    var subEl = document.createElement("div");
+    subEl.style.cssText = "font-size:13px;color:var(--muted);margin-top:6px";
+    subEl.textContent = "授权路径: /" + (s.root || "") + " · 到期: " + fmtTime(s.expires_at);
+    card.appendChild(codeEl); card.appendChild(subEl);
+    wrap.appendChild(card);
+
+    var lim = [];
+    if (s.max_size_mb) lim.push("单文件 ≤ " + s.max_size_mb + " MiB");
+    if (s.max_total_mb) lim.push("总配额 " + fmtSize(s.uploaded_bytes) + " / " + s.max_total_mb + " MiB");
+    if (s.max_files) lim.push("已传文件 " + s.upload_count + " / " + s.max_files);
+    if (lim.length) {
+      var p = document.createElement("div");
+      p.style.cssText = "font-size:13px;color:var(--muted);margin-bottom:12px";
+      p.textContent = lim.join(" · ");
+      wrap.appendChild(p);
+    }
+
+    var row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:8px;flex-wrap:wrap";
+    if (plain) {
+      var b1 = document.createElement("button");
+      b1.className = "btn primary press"; b1.style.flex = "1"; b1.textContent = "复制直达快链";
+      b1.onclick = function () { copyText(quickLink, "已复制直达链接，发给另一台设备点开即进"); };
+      row.appendChild(b1);
+      if (navigator.share) {
+        var b2 = document.createElement("button");
+        b2.className = "btn soft press"; b2.textContent = "系统分享";
+        b2.onclick = function () {
+          navigator.share({ title: "rDOS 快传空间", text: "快传读写码: " + dispCode, url: quickLink }).catch(function () {});
+        };
+        row.appendChild(b2);
+      }
+    }
+    wrap.appendChild(row);
+    openSheet("dialogScrim");
+  });
+
+  /* -------------------- 2. 目录浏览、排序、网格切换与多选 -------------------- */
+  function navigateTo(path, push) {
+    if (state.ctrl) { state.ctrl.abort(); state.ctrl = null; }
+    state.path = path;
+    state.cont = null;
+    state.rows = [];
+    exitSelection();
+    $("searchInput").value = "";
+    var url = "/" + (path ? ("?path=" + encodeURIComponent(path)) : "");
+    if (push) history.pushState({ path: path }, "", url);
+    else history.replaceState({ path: path }, "", url);
+    loadList(false);
+  }
+
+  window.addEventListener("popstate", function (ev) {
+    if (!state.session) return;
+    var p = (ev.state && typeof ev.state.path === "string") ? ev.state.path : "";
+    state.path = p; state.cont = null; state.rows = [];
+    exitSelection();
+    loadList(false);
+  });
+
+  async function loadList(append) {
+    if (append && state.loading) return;
+    if (state.ctrl) state.ctrl.abort();
+    var ctrl = new AbortController();
+    state.ctrl = ctrl;
+    var seq = ++state.reqSeq;
+    state.loading = true;
+    $("moreBtn").disabled = true;
+
+    var url = "/api/space/list?path=" + encodeURIComponent(state.path) +
+      (append && state.cont ? ("&continuation=" + encodeURIComponent(state.cont)) : "");
+    try {
+      var r = await fetch(url, { signal: ctrl.signal });
+      var j = await r.json();
+      if (seq !== state.reqSeq) return;
+      state.loading = false;
+      $("moreBtn").disabled = false;
+      if (r.status === 401) { enterGate("读写码已失效，请重新输入"); return; }
+      if (!r.ok) {
+        if (r.status === 400 && state.path) { navigateTo("", false); return; }
+        toast(j.error || "加载目录失败", true);
+        return;
+      }
+      state.rows = append ? state.rows.concat(j.entries || []) : (j.entries || []);
+      state.cont = j.next_token || null;
+      renderCrumbs();
+      renderItems();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (seq !== state.reqSeq) return;
+      state.loading = false;
+      $("moreBtn").disabled = false;
+      toast("网络连接异常，请点刷新重试", true);
+    }
+  }
+
+  function renderCrumbs() {
+    var c = $("crumbs");
+    c.textContent = "";
+    var rootEl = document.createElement("span");
+    rootEl.className = "crumb" + (state.path ? "" : " cur");
+    rootEl.textContent = "全部文件";
+    if (state.path) rootEl.onclick = function () { navigateTo("", true); };
+    c.appendChild(rootEl);
+
+    if (state.path) {
+      var segs = state.path.split("/");
+      segs.forEach(function (seg, i) {
+        var sep = document.createElement("span");
+        sep.className = "crumb-sep"; sep.textContent = "/";
+        c.appendChild(sep);
+        var isLast = i === segs.length - 1;
+        var el = document.createElement("span");
+        el.className = "crumb" + (isLast ? " cur" : "");
+        el.textContent = seg;
+        if (!isLast) {
+          var target = segs.slice(0, i + 1).join("/");
+          el.onclick = function () { navigateTo(target, true); };
+        }
+        c.appendChild(el);
+      });
+    }
+    c.scrollLeft = c.scrollWidth;
+  }
+
+  function filteredSortedRows() {
+    var q = $("searchInput").value.trim().toLowerCase();
+    var list = state.rows.filter(function (e) {
+      return !q || e.name.toLowerCase().indexOf(q) >= 0;
+    });
+    var k = state.sortBy, mul = state.sortAsc ? 1 : -1;
+    list.sort(function (a, b) {
+      if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      if (k === "size") return ((a.size || 0) - (b.size || 0)) * mul;
+      if (k === "mtime") return String(a.mtime || "").localeCompare(String(b.mtime || "")) * mul;
+      return a.name.localeCompare(b.name) * mul;
+    });
+    return list;
+  }
+
+  function typeBadge(e) {
+    if (e.is_dir) return "DIR";
+    var pk = e.preview_kind;
+    if (pk === "video") return "VID";
+    if (pk === "audio") return "AUD";
+    if (pk === "pdf") return "PDF";
+    if (pk === "text") return "TXT";
+    var dot = e.name.lastIndexOf(".");
+    return dot > 0 ? e.name.slice(dot + 1, dot + 5).toUpperCase() : "FILE";
+  }
+
+  function renderItems() {
+    var host = $("itemsHost");
+    host.textContent = "";
+    $("contentWrap").classList.toggle("selecting", state.selecting);
+    var list = filteredSortedRows();
+
+    if (list.length === 0 && !state.loading) {
+      var emp = document.createElement("div");
+      emp.className = "empty-box";
+      emp.textContent = $("searchInput").value.trim()
+        ? "没有匹配的文件"
+        : "此目录为空 · 点击下方按钮上传照片、文件或快贴文字";
+      host.appendChild(emp);
+    } else if (state.view === "grid") {
+      var g = document.createElement("div");
+      g.className = "grid-wrap";
+      list.forEach(function (e) {
+        var card = document.createElement("div");
+        var isSel = !!state.selected[e.path];
+        card.className = "grid-card" + (isSel ? " selected" : "");
+
+        var chk = document.createElement("div");
+        chk.className = "chk"; chk.textContent = isSel ? "✓" : "";
+        card.appendChild(chk);
+
+        var th = document.createElement("div");
+        th.className = "grid-thumb";
+        if (!e.is_dir && e.preview_kind === "image") {
+          var img = document.createElement("img");
+          img.loading = "lazy";
+          img.src = dlURL(e.path, "inline");
+          img.alt = e.name;
+          th.appendChild(img);
+        } else {
+          th.textContent = e.is_dir ? "📁 目录" : typeBadge(e);
+        }
+        card.appendChild(th);
+
+        var meta = document.createElement("div");
+        meta.className = "grid-meta";
+        var nm = document.createElement("div");
+        nm.className = "item-title"; nm.style.fontSize = "13.5px";
+        nm.textContent = e.is_dir ? (e.name + "/") : e.name;
+        var sb = document.createElement("div");
+        sb.className = "item-sub";
+        sb.textContent = e.is_dir ? "文件夹" : fmtSize(e.size);
+        meta.appendChild(nm); meta.appendChild(sb);
+        card.appendChild(meta);
+
+        var more = document.createElement("button");
+        more.type = "button"; more.className = "grid-more"; more.textContent = "⋯";
+        more.onclick = function (ev) { ev.stopPropagation(); openItemActions(e); };
+        card.appendChild(more);
+
+        card.onclick = function () { onItemTap(e); };
+        g.appendChild(card);
+      });
+      host.appendChild(g);
+    } else {
+      var cardList = document.createElement("div");
+      cardList.className = "list-card";
+      list.forEach(function (e) {
+        var row = document.createElement("div");
+        var isSel = !!state.selected[e.path];
+        row.className = "row-item" + (isSel ? " selected" : "");
+
+        var chk = document.createElement("div");
+        chk.className = "chk"; chk.textContent = isSel ? "✓" : "";
+        row.appendChild(chk);
+
+        var ico = document.createElement("div");
+        ico.className = "ico" + (e.is_dir ? " dir" : "");
+        if (!e.is_dir && e.preview_kind === "image") {
+          var img = document.createElement("img");
+          img.loading = "lazy";
+          img.src = dlURL(e.path, "inline");
+          img.alt = "";
+          ico.appendChild(img);
+        } else {
+          ico.textContent = typeBadge(e);
+        }
+        row.appendChild(ico);
+
+        var main = document.createElement("div");
+        main.className = "item-main";
+        var t = document.createElement("div");
+        t.className = "item-title";
+        t.textContent = e.is_dir ? (e.name + "/") : e.name;
+        var s = document.createElement("div");
+        s.className = "item-sub";
+        s.textContent = e.is_dir ? "文件夹" : (fmtSize(e.size) + " · " + fmtTime(e.mtime));
+        main.appendChild(t); main.appendChild(s);
+        row.appendChild(main);
+
+        var more = document.createElement("button");
+        more.type = "button"; more.className = "more-dots press"; more.textContent = "⋯";
+        more.onclick = function (ev) { ev.stopPropagation(); openItemActions(e); };
+        row.appendChild(more);
+
+        row.onclick = function () { onItemTap(e); };
+        cardList.appendChild(row);
+      });
+      host.appendChild(cardList);
+    }
+
+    $("moreBtn").style.display = state.cont ? "block" : "none";
+    updateBatchBar();
+  }
+
+  function onItemTap(e) {
+    if (state.selecting) {
+      if (state.selected[e.path]) delete state.selected[e.path];
+      else state.selected[e.path] = e;
+      renderItems();
+      return;
+    }
+    if (e.is_dir) {
+      navigateTo(e.path, true);
+    } else {
+      openPreview(e);
+    }
+  }
+
+  $("refreshBtn").addEventListener("click", function () { loadList(false); toast("已刷新"); });
+  $("searchInput").addEventListener("input", renderItems);
+  $("moreBtn").addEventListener("click", function () { if (state.cont && !state.loading) loadList(true); });
+
+  $("sortBtn").addEventListener("click", function () {
+    var modes = [
+      { by: "mtime", asc: false, label: "时间↓" },
+      { by: "name", asc: true, label: "名称↑" },
+      { by: "size", asc: false, label: "大小↓" }
+    ];
+    var idx = modes.findIndex(function (m) { return m.by === state.sortBy; });
+    var next = modes[(idx + 1) % modes.length];
+    state.sortBy = next.by; state.sortAsc = next.asc;
+    $("sortBtn").textContent = next.label;
+    renderItems();
+  });
+
+  $("viewBtn").addEventListener("click", function () {
+    state.view = state.view === "list" ? "grid" : "list";
+    $("viewBtn").textContent = state.view === "list" ? "网格" : "列表";
+    $("viewBtn").classList.toggle("active", state.view === "grid");
+    renderItems();
+  });
+
+  /* -------------------- 多选与批量管理 -------------------- */
+  function exitSelection() {
+    state.selecting = false;
+    state.selected = {};
+    $("selectToggleBtn").textContent = "多选";
+    $("normalDock").style.display = "grid";
+    $("batchDock").style.display = "none";
+    $("contentWrap").classList.remove("selecting");
+  }
+
+  function updateBatchBar() {
+    if (!state.selecting) return;
+    var keys = Object.keys(state.selected);
+    $("delCountTxt").textContent = keys.length ? ("删除(" + keys.length + ")") : "删除";
+    var visible = filteredSortedRows();
+    var allChecked = visible.length > 0 && visible.every(function (e) { return !!state.selected[e.path]; });
+    $("selAllTxt").textContent = allChecked ? "取消全选" : "全选";
+  }
+
+  $("selectToggleBtn").addEventListener("click", function () {
+    if (state.selecting) {
+      exitSelection();
+    } else {
+      state.selecting = true;
+      state.selected = {};
+      $("selectToggleBtn").textContent = "完成";
+      $("normalDock").style.display = "none";
+      $("batchDock").style.display = "grid";
+    }
+    renderItems();
+  });
+
+  $("btnSelectAll").addEventListener("click", function () {
+    var visible = filteredSortedRows();
+    var allChecked = visible.length > 0 && visible.every(function (e) { return !!state.selected[e.path]; });
+    if (allChecked) state.selected = {};
+    else visible.forEach(function (e) { state.selected[e.path] = e; });
+    renderItems();
+  });
+
+  $("btnBatchDl").addEventListener("click", function () {
+    var files = Object.values(state.selected).filter(function (e) { return !e.is_dir; });
+    if (!files.length) { toast("请先勾选要下载的文件", true); return; }
+    files.forEach(function (f, i) {
+      setTimeout(function () {
+        var a = document.createElement("a");
+        a.href = dlURL(f.path, "att");
+        a.download = f.name;
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      }, i * 320);
+    });
+    toast("已开始下载 " + files.length + " 个文件");
+  });
+
+  $("btnBatchMove").addEventListener("click", function () {
+    var files = Object.values(state.selected).filter(function (e) { return !e.is_dir; });
+    if (!files.length) { toast("请选择要移动的文件（暂不支持整目录移动）", true); return; }
+    promptInput("移动 " + files.length + " 个文件到目标目录", state.path, "输入目标目录路径（空串表示空间根目录）", async function (targetDir) {
+      var cleanDir = targetDir.trim().replace(/^\/+|\/+$/g, "");
+      for (var i = 0; i < files.length; i++) {
+        var f = files[i];
+        var dst = joinRel(cleanDir, f.name);
+        if (dst !== f.path) {
+          await apiJSON("/api/space/rename", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ src: f.path, dst: dst, allow_overwrite: false })
+          });
+        }
+      }
+      toast("已移动 " + files.length + " 个文件");
+      exitSelection();
+      loadList(false);
+    });
+  });
+
+  $("btnBatchDel").addEventListener("click", function () {
+    var items = Object.values(state.selected);
+    if (!items.length) { toast("请先勾选要删除的项目", true); return; }
+    confirmDialog("确认删除选中的 " + items.length + " 项？", "删除后不可恢复（含所选子目录内的全部文件）。", async function () {
+      var files = items.filter(function (e) { return !e.is_dir; }).map(function (e) { return e.path; });
+      var dirs = items.filter(function (e) { return e.is_dir; }).map(function (e) { return e.path; });
+      await apiJSON("/api/space/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ files: files, dirs: dirs })
+      });
+      toast("已删除 " + items.length + " 项");
+      exitSelection();
+      loadList(false);
+    });
+  });
+
+  /* -------------------- 3. 预览、iOS 存相册分享、文本编辑与单项操作 -------------------- */
+  async function nativeShareFile(entry) {
+    if (!navigator.share) {
+      window.location.href = dlURL(entry.path, "att");
+      return;
+    }
+    // 小于 80MB 的图片/文件尝试拉取 Blob 调用系统原生分享面板（iOS 可直接“存储图像”到系统相册！）
+    if (entry.size <= 80 * 1024 * 1024 && navigator.canShare) {
+      try {
+        toast("正在准备系统分享…");
+        var resp = await fetch(dlURL(entry.path, "inline"));
+        if (resp.ok) {
+          var blob = await resp.blob();
+          var file = new File([blob], entry.name, { type: blob.type || "application/octet-stream" });
+          if (navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: entry.name });
+            return;
+          }
+        }
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+      }
+    }
+    try {
+      await navigator.share({ title: entry.name, url: location.origin + dlURL(entry.path, "att") });
+    } catch (_) {}
+  }
+
+  async function openPreview(e) {
+    $("pvTitle").textContent = e.name;
+    var body = $("pvBody"), meta = $("pvMeta"), acts = $("pvActions");
+    body.innerHTML = ""; meta.textContent = fmtSize(e.size) + " · " + fmtTime(e.mtime);
+    acts.innerHTML = "";
+    openSheet("previewScrim");
+
+    var pk = e.preview_kind;
+    if (pk === "image") {
+      var stg = document.createElement("div"); stg.className = "preview-stage";
+      var img = document.createElement("img"); img.src = dlURL(e.path, "inline"); img.alt = e.name;
+      stg.appendChild(img); body.appendChild(stg);
+    } else if (pk === "video") {
+      var stgV = document.createElement("div"); stgV.className = "preview-stage";
+      var vid = document.createElement("video");
+      vid.controls = true; vid.playsInline = true; vid.setAttribute("playsinline", "");
+      vid.preload = "metadata"; vid.src = dlURL(e.path, "inline");
+      stgV.appendChild(vid); body.appendChild(stgV);
+    } else if (pk === "audio") {
+      var stgA = document.createElement("div"); stgA.className = "preview-stage";
+      var aud = document.createElement("audio"); aud.controls = true; aud.src = dlURL(e.path, "inline");
+      stgA.appendChild(aud); body.appendChild(stgA);
+    } else if (pk === "text" && e.size <= ((state.session && state.session.inline_max_bytes) || 524288)) {
+      body.textContent = "正在加载文本…";
+      try {
+        var tj = await apiJSON("/api/space/text?key=" + encodeURIComponent(e.path));
+        body.innerHTML = "";
+        var ta = document.createElement("textarea");
+        ta.className = "text-editor";
+        ta.value = tj.content || "";
+        body.appendChild(ta);
+        if (tj.sha256) meta.textContent += " · SHA-256: " + tj.sha256.slice(0, 16) + "…";
+
+        var copyBtn = document.createElement("button");
+        copyBtn.className = "btn primary press"; copyBtn.textContent = "复制全文";
+        copyBtn.onclick = function () { copyText(ta.value, "已复制文本内容"); };
+        acts.appendChild(copyBtn);
+
+        var saveBtn = document.createElement("button");
+        saveBtn.className = "btn soft press"; saveBtn.textContent = "保存修改";
+        saveBtn.onclick = async function () {
+          saveBtn.disabled = true;
+          try {
+            await apiJSON("/api/space/text", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ directory: dirOf(e.path), filename: e.name, content: ta.value, allow_overwrite: true })
+            });
+            toast("已保存修改");
+            loadList(false);
+          } catch (err) { toast(err.message, true); }
+          finally { saveBtn.disabled = false; }
+        };
+        acts.appendChild(saveBtn);
+      } catch (err) {
+        body.textContent = "无法内联读取: " + err.message;
+      }
+    } else {
+      var box = document.createElement("div");
+      box.className = "preview-stage";
+      box.style.padding = "32px 16px";
+      box.textContent = pk === "pdf" ? "PDF 文档 · 可点击下方按钮在新标签预览或下载" : "二进制文件 · 点击下方按钮直连高速下载";
+      body.appendChild(box);
+      if (pk === "pdf") {
+        var openPdf = document.createElement("a");
+        openPdf.className = "btn soft press"; openPdf.textContent = "打开 PDF";
+        openPdf.href = dlURL(e.path, "inline"); openPdf.target = "_blank"; openPdf.rel = "noopener";
+        acts.appendChild(openPdf);
+      }
+    }
+
+    var dlA = document.createElement("a");
+    dlA.className = "btn " + (pk === "text" ? "" : "primary ") + "press";
+    dlA.textContent = "下载文件";
+    dlA.href = dlURL(e.path, "att"); dlA.download = e.name;
+    acts.appendChild(dlA);
+
+    if (navigator.share) {
+      var shBtn = document.createElement("button");
+      shBtn.className = "btn soft press";
+      shBtn.textContent = pk === "image" ? "存相册 / 分享" : "系统分享";
+      shBtn.onclick = function () { nativeShareFile(e); };
+      acts.appendChild(shBtn);
+    }
+
+    var moreBtn = document.createElement("button");
+    moreBtn.className = "btn press"; moreBtn.textContent = "更多…";
+    moreBtn.onclick = function () { closeSheet("previewScrim"); openItemActions(e); };
+    acts.appendChild(moreBtn);
+  }
+
+  function openItemActions(e) {
+    $("actTitle").textContent = e.is_dir ? (e.name + "/") : e.name;
+    var list = $("actList");
+    list.innerHTML = "";
+    function add(label, cls, fn) {
+      var b = document.createElement("button");
+      b.type = "button"; b.className = "act-item press" + (cls ? (" " + cls) : "");
+      b.textContent = label;
+      b.onclick = function () { closeSheet("actionScrim"); fn(); };
+      list.appendChild(b);
+    }
+
+    if (e.is_dir) {
+      add("打开文件夹", "", function () { navigateTo(e.path, true); });
+      add("删除整个文件夹", "danger", function () {
+        confirmDialog("删除文件夹「" + e.name + "/」？", "该文件夹及其所有子目录文件将被彻底删除。", async function () {
+          await apiJSON("/api/space/delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ files: [], dirs: [e.path] })
+          });
+          toast("文件夹已删除"); loadList(false);
+        });
+      });
+    } else {
+      add("预览 / 查看详情", "", function () { openPreview(e); });
+      add("下载文件", "", function () { window.location.href = dlURL(e.path, "att"); });
+      if (navigator.share) {
+        add(e.preview_kind === "image" ? "存入手机相册 / 系统分享" : "手机系统分享", "", function () { nativeShareFile(e); });
+      }
+      add("重命名 / 移动路径", "", function () {
+        promptInput("重命名或移动", e.path, "输入新路径（如 新文件名.ext 或 子目录/文件名.ext）", async function (dst) {
+          await apiJSON("/api/space/rename", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ src: e.path, dst: dst.trim(), allow_overwrite: false })
+          });
+          toast("已重命名/移动"); loadList(false);
+        });
+      });
+      add("创建副本", "", function () {
+        var dot = e.name.lastIndexOf(".");
+        var copyName = dot > 0 ? (e.name.slice(0, dot) + " - 副本" + e.name.slice(dot)) : (e.name + " - 副本");
+        promptInput("复制文件到", joinRel(dirOf(e.path), copyName), "目标文件路径", async function (dst) {
+          await apiJSON("/api/space/copy", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ src: e.path, dst: dst.trim(), allow_overwrite: false })
+          });
+          toast("已创建副本"); loadList(false);
+        });
+      });
+      add("删除文件", "danger", function () {
+        confirmDialog("删除文件「" + e.name + "」？", "删除后不可恢复。", async function () {
+          await apiJSON("/api/space/delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ files: [e.path], dirs: [] })
+          });
+          toast("已删除"); loadList(false);
+        });
+      });
+    }
+    openSheet("actionScrim");
+  }
+
+  /* -------------------- 通用输入与确认抽屉 -------------------- */
+  function promptInput(title, initialVal, placeholder, onSubmit) {
+    $("dlgTitle").textContent = title;
+    var body = $("dlgBody");
+    body.innerHTML = "";
+    var form = document.createElement("form");
+    var inp = document.createElement("input");
+    inp.type = "text"; inp.value = initialVal || ""; inp.placeholder = placeholder || "";
+    inp.style.cssText = "width:100%;border:1px solid var(--border);background:var(--surface-2);border-radius:12px;padding:11px 13px;outline:none";
+    var btn = document.createElement("button");
+    btn.type = "submit"; btn.className = "btn primary press";
+    btn.style.cssText = "width:100%;margin-top:12px;padding:12px";
+    btn.textContent = "确定";
+    form.appendChild(inp); form.appendChild(btn);
+    form.onsubmit = async function (ev) {
+      ev.preventDefault();
+      var v = inp.value.trim();
+      if (!v && placeholder.indexOf("空串") < 0) return;
+      btn.disabled = true;
+      try { await onSubmit(inp.value); closeSheet("dialogScrim"); }
+      catch (err) { toast(err.message, true); btn.disabled = false; }
+    };
+    body.appendChild(form);
+    openSheet("dialogScrim");
+    setTimeout(function () { inp.focus(); inp.select(); }, 80);
+  }
+
+  function confirmDialog(title, desc, onConfirm) {
+    $("dlgTitle").textContent = title;
+    var body = $("dlgBody");
+    body.innerHTML = "";
+    var p = document.createElement("div");
+    p.style.cssText = "font-size:14px;color:var(--muted);margin-bottom:16px";
+    p.textContent = desc;
+    var row = document.createElement("div");
+    row.style.cssText = "display:flex;gap:10px";
+    var cancel = document.createElement("button");
+    cancel.type = "button"; cancel.className = "btn press"; cancel.style.flex = "1"; cancel.textContent = "取消";
+    cancel.onclick = function () { closeSheet("dialogScrim"); };
+    var ok = document.createElement("button");
+    ok.type = "button"; ok.className = "btn danger press"; ok.style.cssText = "flex:1;padding:12px;font-weight:700"; ok.textContent = "确认删除";
+    ok.onclick = async function () {
+      ok.disabled = true;
+      try { await onConfirm(); closeSheet("dialogScrim"); }
+      catch (err) { toast(err.message, true); ok.disabled = false; }
+    };
+    row.appendChild(cancel); row.appendChild(ok);
+    body.appendChild(p); body.appendChild(row);
+    openSheet("dialogScrim");
+  }
+
+  /* -------------------- 4. 新建目录 & 快贴文字 -------------------- */
+  $("btnMkdir").addEventListener("click", function () {
+    promptInput("新建文件夹", "", "输入文件夹名称", async function (name) {
+      var rel = joinRel(state.path, name.trim().replace(/^\/+|\/+$/g, ""));
+      await apiJSON("/api/space/mkdir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: rel })
+      });
+      toast("文件夹已创建");
+      loadList(false);
+    });
+  });
+
+  $("btnQuickText").addEventListener("click", function () {
+    var now = new Date(), p = function (x) { return (x < 10 ? "0" : "") + x; };
+    $("txtFilename").value = "note_" + p(now.getHours()) + p(now.getMinutes()) + p(now.getSeconds()) + ".txt";
+    $("txtContent").value = "";
+    openSheet("textScrim");
+    setTimeout(function () { $("txtContent").focus(); }, 80);
+  });
+
+  $("pasteBodyBtn").addEventListener("click", async function () {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      $("txtContent").focus(); toast("请长按文本框粘贴"); return;
+    }
+    try {
+      var t = await navigator.clipboard.readText();
+      $("txtContent").value = t;
+      toast("已粘贴剪贴板内容");
+    } catch (_) {
+      $("txtContent").focus(); toast("请在文本框长按粘贴");
+    }
+  });
+
+  $("saveTxtBtn").addEventListener("click", async function () {
+    var fn = $("txtFilename").value.trim() || "note.txt";
+    if (fn.indexOf(".") < 0) fn += ".txt";
+    var content = $("txtContent").value;
+    $("saveTxtBtn").disabled = true;
+    try {
+      await apiJSON("/api/space/text", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ directory: state.path, filename: fn, content: content, allow_overwrite: true })
+      });
+      closeSheet("textScrim");
+      toast("已保存 " + fn);
+      loadList(false);
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      $("saveTxtBtn").disabled = false;
+    }
+  });
+
+  /* -------------------- 5. 移动端强化上传引擎（WakeLock + iOS 连拍改名 + 并发分片重试） -------------------- */
+  $("btnPickFile").addEventListener("click", function () { $("filePicker").click(); });
+  $("btnPickMedia").addEventListener("click", function () { $("mediaPicker").click(); });
+  $("filePicker").addEventListener("change", function () { enqueueFiles($("filePicker").files); $("filePicker").value = ""; });
+  $("mediaPicker").addEventListener("change", function () { enqueueFiles($("mediaPicker").files); $("mediaPicker").value = ""; });
+  $("uploadPill").addEventListener("click", function () { openSheet("uploadScrim"); });
+  $("clearDoneBtn").addEventListener("click", function () {
+    state.uploads = state.uploads.filter(function (u) { return u.status === "running" || u.status === "queued"; });
+    renderUploads();
+  });
+
+  // 全局粘贴图片直传 + 桌面拖拽文件直传
+  window.addEventListener("paste", function (ev) {
+    if (!state.session) return;
+    var tag = (document.activeElement && document.activeElement.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    var files = ev.clipboardData && ev.clipboardData.files;
+    if (files && files.length) { ev.preventDefault(); enqueueFiles(files); }
+  });
+  var dragDepth = 0;
+  window.addEventListener("dragenter", function (ev) {
+    if (!state.session) return;
+    ev.preventDefault(); dragDepth++; $("dropVeil").classList.add("show");
+  });
+  window.addEventListener("dragover", function (ev) { if (state.session) ev.preventDefault(); });
+  window.addEventListener("dragleave", function () {
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) $("dropVeil").classList.remove("show");
+  });
+  window.addEventListener("drop", function (ev) {
+    if (!state.session) return;
+    ev.preventDefault(); dragDepth = 0; $("dropVeil").classList.remove("show");
+    if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) {
+      enqueueFiles(ev.dataTransfer.files);
+    }
+  });
+
+  function normalizeMobileFilename(rawName) {
+    // 修复 iOS Safari 相机拍照一律叫 image.jpg / capturedvideo.mov 导致混淆的问题
+    var lower = (rawName || "file").toLowerCase();
+    if (/^(image|capturedvideo|video)\.(jpg|jpeg|png|heic|webp|mov|mp4)$/.test(lower)) {
+      var ext = rawName.slice(rawName.lastIndexOf("."));
+      var d = new Date(), p = function (x) { return (x < 10 ? "0" : "") + x; };
+      var stamp = d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "_" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + "_" + Math.floor(Math.random() * 90 + 10);
+      var prefix = lower.indexOf("video") >= 0 || ext.toLowerCase() === ".mov" || ext.toLowerCase() === ".mp4" ? "video_" : "photo_";
+      return prefix + stamp + ext;
+    }
+    return rawName;
+  }
+
+  async function acquireWakeLock() {
+    if (!("wakeLock" in navigator) || state.wakeLock) return;
+    try { state.wakeLock = await navigator.wakeLock.request("screen"); } catch (_) {}
+  }
+  function releaseWakeLockIfIdle() {
+    var active = state.uploads.some(function (u) { return u.status === "running" || u.status === "queued"; });
+    if (!active && state.wakeLock) {
+      try { state.wakeLock.release(); } catch (_) {}
+      state.wakeLock = null;
+    }
+  }
+
+  var pumpRunning = false;
+  function enqueueFiles(fileList) {
+    var arr = Array.from(fileList || []);
+    if (!arr.length) return;
+    arr.forEach(function (file) {
+      var relSub = (file.webkitRelativePath || "").replace(/^\/+/, "");
+      var targetDir = state.path;
+      var fname = normalizeMobileFilename(file.name);
+      if (relSub && relSub.indexOf("/") >= 0) {
+        targetDir = joinRel(state.path, dirOf(relSub));
+        fname = relSub.slice(relSub.lastIndexOf("/") + 1);
+      }
+      state.uploads.unshift({
+        id: Math.random().toString(36).slice(2),
+        file: file,
+        dir: targetDir,
+        name: fname,
+        loaded: 0,
+        total: file.size,
+        speedBps: 0,
+        status: "queued", // queued | running | done | error | canceled
+        msg: "排队中",
+        uploadId: "",
+        aborted: false,
+        xhrs: []
+      });
+    });
+    renderUploads();
+    pumpQueue();
+  }
+
+  async function pumpQueue() {
+    if (pumpRunning) return;
+    pumpRunning = true;
+    await acquireWakeLock();
+    try {
+      while (true) {
+        var job = state.uploads.slice().reverse().find(function (u) { return u.status === "queued"; });
+        if (!job) break;
+        await runUploadJob(job);
+      }
+    } finally {
+      pumpRunning = false;
+      releaseWakeLockIfIdle();
+      renderUploads();
+      loadList(false);
+    }
+  }
+
+  function xhrPutBlob(job, url, blob, headers, onProgress) {
+    return new Promise(function (resolve, reject) {
+      if (job.aborted) { reject(new Error("已取消")); return; }
+      var xhr = new XMLHttpRequest();
+      job.xhrs.push(xhr);
+      xhr.open("PUT", url, true);
+      Object.keys(headers || {}).forEach(function (k) {
+        if (k.toLowerCase() !== "content-length") xhr.setRequestHeader(k, headers[k]);
+      });
+      xhr.upload.onprogress = function (ev) {
+        if (ev.lengthComputable && onProgress) onProgress(ev.loaded);
+      };
+      xhr.onload = function () {
+        job.xhrs = job.xhrs.filter(function (x) { return x !== xhr; });
+        if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.getResponseHeader("ETag") || "");
+        else reject(new Error("存储桶返回 HTTP " + xhr.status));
+      };
+      xhr.onerror = function () {
+        job.xhrs = job.xhrs.filter(function (x) { return x !== xhr; });
+        reject(new Error("CORS 或网络中断：请确认桶 CORS 已允许当前域名的 PUT 请求"));
+      };
+      xhr.onabort = function () {
+        job.xhrs = job.xhrs.filter(function (x) { return x !== xhr; });
+        reject(new Error("已取消"));
+      };
+      xhr.send(blob);
+    });
+  }
+
+  async function putWithRetry(job, url, blob, headers, onProgress) {
+    var lastErr = null;
+    for (var i = 0; i < 3; i++) {
+      if (job.aborted) throw new Error("已取消");
+      try {
+        return await xhrPutBlob(job, url, blob, headers, onProgress);
+      } catch (err) {
+        lastErr = err;
+        if (job.aborted) throw err;
+        await new Promise(function (r) { setTimeout(r, 600 * (i + 1)); });
+      }
+    }
+    throw lastErr;
+  }
+
+  async function runUploadJob(job) {
+    job.status = "running"; job.msg = "申请直传凭证…";
+    var startTs = performance.now();
+    renderUploads();
+
+    try {
+      var overwrite = $("overwriteToggle").checked;
+      var plan = await apiJSON("/api/space/upload/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          directory: job.dir,
+          filename: job.name,
+          size_bytes: job.file.size,
+          content_type: job.file.type || "application/octet-stream",
+          allow_overwrite: overwrite,
+          on_conflict: overwrite ? "overwrite" : "rename"
+        })
+      });
+      // 若自动重命名生效，同步最终文件名以便后续 complete/abort 定位同一路径
+      var finalPath = plan.path;
+      job.name = finalPath.indexOf("/") >= 0 ? finalPath.slice(finalPath.lastIndexOf("/") + 1) : finalPath;
+
+      if (plan.mode === "direct") {
+        await putWithRetry(job, plan.url, job.file, plan.required_headers || {}, function (loaded) {
+          job.loaded = loaded;
+          var sec = Math.max(0.1, (performance.now() - startTs) / 1000);
+          job.speedBps = loaded / sec;
+          job.msg = Math.min(100, Math.round(loaded * 100 / Math.max(1, job.total))) + "%";
+          renderUploads();
+        });
+      } else {
+        job.uploadId = plan.upload_id;
+        var partSize = plan.part_size, count = plan.part_count;
+        var urlMap = {};
+        (plan.part_urls || []).forEach(function (u, i) { urlMap[i + 1] = u; });
+        var partProgress = {};
+        var nextPart = 1;
+
+        async function worker() {
+          while (!job.aborted) {
+            var p = nextPart++;
+            if (p > count) return;
+            if (!urlMap[p]) {
+              var batch = [];
+              for (var k = p; k <= Math.min(count, p + 99); k++) if (!urlMap[k]) batch.push(k);
+              if (batch.length) {
+                var r = await apiJSON("/api/space/upload/part-urls", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ directory: job.dir, filename: job.name, upload_id: job.uploadId, part_numbers: batch })
+                });
+                (r.parts || []).forEach(function (x) { urlMap[x.part] = x.url; });
+              }
+            }
+            var s = (p - 1) * partSize, e = Math.min(job.file.size, s + partSize);
+            await putWithRetry(job, urlMap[p], job.file.slice(s, e), {}, function (pLoaded) {
+              partProgress[p] = pLoaded;
+              var sum = 0;
+              Object.keys(partProgress).forEach(function ( key ) { sum += partProgress[key]; });
+              job.loaded = sum;
+              var sec = Math.max(0.1, (performance.now() - startTs) / 1000);
+              job.speedBps = sum / sec;
+              job.msg = "分片 " + Math.min(99, Math.round(sum * 100 / Math.max(1, job.total))) + "%";
+              renderUploads();
+            });
+            partProgress[p] = e - s;
+          }
+        }
+
+        // 移动端/桌面端 3 路并发分片直传，兼顾高吞吐与低内存
+        await Promise.all([worker(), worker(), worker()]);
+        job.msg = "合并分片中…"; renderUploads();
+        await apiJSON("/api/space/upload/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ directory: job.dir, filename: job.name, upload_id: job.uploadId })
+        });
+      }
+      job.loaded = job.total;
+      job.status = "done";
+      job.msg = "已完成";
+    } catch (err) {
+      if (job.uploadId) {
+        fetch("/api/space/upload/abort", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ directory: job.dir, filename: job.name, upload_id: job.uploadId })
+        }).catch(function () {});
+      }
+      job.status = job.aborted ? "canceled" : "error";
+      job.msg = err.message || "上传失败";
+      if (!job.aborted) toast(job.name + ": " + job.msg, true);
+    }
+    renderUploads();
+  }
+
+  function cancelJob(job) {
+    job.aborted = true;
+    job.xhrs.slice().forEach(function (x) { try { x.abort(); } catch (_) {} });
+    if (job.status === "queued") { job.status = "canceled"; job.msg = "已取消"; }
+    renderUploads();
+  }
+
+  function renderUploads() {
+    var active = state.uploads.filter(function (u) { return u.status === "running" || u.status === "queued"; });
+    var pill = $("uploadPill");
+    if (active.length) {
+      var cur = active.find(function (u) { return u.status === "running"; }) || active[0];
+      var pct = cur.total > 0 ? Math.round(cur.loaded * 100 / cur.total) : 0;
+      var spd = cur.speedBps > 0 ? (" · " + fmtSize(Math.round(cur.speedBps)) + "/s") : "";
+      $("uploadPillTxt").textContent = "上传中 (" + active.length + ") · " + pct + "%" + spd;
+      pill.style.display = "inline-flex";
+    } else {
+      pill.style.display = "none";
+    }
+
+    var box = $("uploadList");
+    box.innerHTML = "";
+    if (!state.uploads.length) {
+      box.innerHTML = '<div style="text-align:center;color:var(--muted);padding:24px 0">暂无传输任务</div>';
+      return;
+    }
+    state.uploads.forEach(function (u) {
+      var el = document.createElement("div"); el.className = "up-item";
+      var top = document.createElement("div"); top.className = "up-top";
+      var nm = document.createElement("span"); nm.className = "up-name";
+      nm.textContent = u.name + " (" + fmtSize(u.total) + ")";
+      var right = document.createElement("div"); right.style.cssText = "display:flex;align-items:center;gap:8px;flex-shrink:0";
+      var st = document.createElement("span");
+      st.style.fontSize = "12px";
+      st.style.color = u.status === "done" ? "var(--ok)" : (u.status === "error" ? "var(--danger)" : "var(--muted)");
+      st.textContent = u.msg;
+      right.appendChild(st);
+
+      if (u.status === "running" || u.status === "queued") {
+        var cb = document.createElement("button");
+        cb.className = "btn ghost press"; cb.style.padding = "2px 6px"; cb.style.fontSize = "12px"; cb.textContent = "取消";
+        cb.onclick = function () { cancelJob(u); };
+        right.appendChild(cb);
+      }
+      top.appendChild(nm); top.appendChild(right);
+      var bar = document.createElement("div"); bar.className = "up-bar";
+      var fill = document.createElement("div"); fill.className = "up-fill";
+      var pct = u.status === "done" ? 100 : (u.total > 0 ? Math.min(99, Math.round(u.loaded * 100 / u.total)) : 0);
+      fill.style.width = pct + "%";
+      if (u.status === "done") fill.style.background = "var(--ok)";
+      if (u.status === "error") fill.style.background = "var(--danger)";
+      bar.appendChild(fill);
+      el.appendChild(top); el.appendChild(bar);
+      box.appendChild(el);
+    });
+  }
+
+  /* -------------------- 启动检查现有会话或 URL 参数 -------------------- */
+  async function init() {
+    syncKeyModeUI();
+    var sp = new URLSearchParams(location.search);
+    var errCode = sp.get("err");
+    if (errCode) {
+      history.replaceState(null, "", "/");
+      toast(errCode === "rate_limited" ? "尝试过于频繁，请稍后再试" : "快链中的读写码无效或已过期", true);
+    }
+    var urlKey = sp.get("key") || sp.get("k");
+    if (urlKey) {
+      history.replaceState(null, "", "/");
+      await submitKey(urlKey);
+      return;
+    }
+    try {
+      var sess = await apiJSON("/api/space/session");
+      if (sess && sess.authenticated) {
+        enterSpace(sess);
+        return;
+      }
+    } catch (_) {}
+    $("gateView").style.display = "flex";
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

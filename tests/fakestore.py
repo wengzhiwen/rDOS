@@ -86,7 +86,11 @@ class FakeObjectStore:
             entries_map: dict[str, Entry] = {}
             for k in keys:
                 rel = k[len(prefix) :]
+                if not rel:
+                    continue
                 if recursive:
+                    if k.endswith("/"):
+                        continue
                     obj = self.objects[k]
                     entries_map[k] = Entry(
                         name=base_name(k), path=k, is_dir=False, size=len(obj.data), mtime=obj.mtime
@@ -96,6 +100,8 @@ class FakeObjectStore:
                     p = (prefix + sub).rstrip("/")
                     entries_map[p + "/"] = Entry(name=sub, path=p, is_dir=True)
                 else:
+                    if k.endswith("/"):
+                        continue
                     obj = self.objects[k]
                     entries_map[k] = Entry(
                         name=rel, path=k, is_dir=False, size=len(obj.data), mtime=obj.mtime

@@ -1,14 +1,14 @@
 # rDOS — 基于 TOS / S3 的极简文件暂存交换服务（Python + SQLite）
 
-一个**面向 AI Agent 与跨网络文件交换的极简 MCP 服务**（附零依赖 Web 分享页 `/s/<token>` 与浏览器上传投放页 `/u/<token>`）。所有大文件直连火山引擎 TOS（或任意 S3 兼容对象存储），服务器只负责鉴权、元数据、配额与预签名。
+一个**面向 AI Agent 与跨设备（iOS / Android / 电脑）文件快传的极简 MCP + Web 服务**。所有大文件直连火山引擎 TOS（或任意 S3 兼容对象存储），服务器只负责鉴权、元数据、配额与预签名。
 
 ```
                          ┌────────────────────────────┐
    MCP 客户端 ──POST /mcp──▶                          │──签名/元数据──▶ 火山 TOS / S3
    (API key / 上传key)     │     rdos (Python+SQLite) │                  ▲
-                           │  · 三级授权 / 提取码 / 限流│                  │ 文件字节直连
-   浏览器 ──/s/<token>────▶│  · 预签名直链 & 分片编排   │                  │ (预签名 URL)
-   浏览器 ──/u/<token>────▶│  · 审计日志 & 自动清理     │                  │
+                           │  · 6位短读写码 (快传空间)  │                  │ 文件字节直连
+   手机/电脑 ───GET /─────▶│  · 只读分享 & 盲投上传     │                  │ (预签名 URL)
+   (Share Key / 分享链接)   │  · 预签名直链 & 审计日志   │                  │
                            └────────────────────────────┘         客户端/浏览器┘
 ```
 
@@ -16,12 +16,13 @@
 
 | 角色 | 凭据 | 能力 | 获取方式 |
 |---|---|---|---|
-| **PowerUser** | `RDOS_API_KEY` | 全部 24 个 MCP 工具（读写、整理、批量下载、授权、审计） | 服务配置 |
-| **受限上传 Agent** | 上传 key (`ukey_...`) | 10 个受限工具：严格限定在授权目录内上传/续传/读写小文件，可限单文件/总容量/文件数 | `create_upload_key`（仅显示一次） |
-| **Web 分享下载** | 分享链接 (`/s/share_...` 或单文件短链 `/d/share_...`) | 浏览器浏览/预览/下载，支持**单文件分享、提取码、最大下载次数、随时吊销** | `create_share_link`（仅显示一次） |
-| **Web 拖拽投放** | 投放链接 (`/u/drop_...`) | 无需 MCP 客户端，人类直接浏览器拖拽上传，支持**盲投收件箱、提取码与配额限制** | `create_drop_link`（仅显示一次） |
+| **PowerUser** | `RDOS_API_KEY` | 全部 26 个 MCP 工具（读写、整理、批量下载、四类授权、审计） | 服务配置 |
+| **Web 快传空间用户** | **短读写码**（默认 6 位数字如 `582 941` 或自定义短码） | 手机/电脑打开首页 `/` 输入短码（或点 `/k/<短码>` 快链），即可在指定目录及子目录内**任意上传照片视频/文件、下载、存手机相册、快贴文字、新建目录、重命名与删除** | `create_share_key`（有时长与配额控制） |
+| **受限上传 Agent** | 上传 key (`ukey_...`) | 11 个受限工具：严格限定在授权目录内上传/续传/读写小文件/建目录，可限单文件/总容量/文件数 | `create_upload_key`（仅显示一次） |
+| **Web 只读分享** | 分享链接 (`/s/share_...` 或单文件短链 `/d/share_...`) | 浏览器浏览/预览/下载，支持**单文件分享、提取码、最大下载次数、随时吊销** | `create_share_link`（仅显示一次） |
+| **Web 拖拽盲投** | 投放链接 (`/u/drop_...`) | 无需 MCP 客户端，人类直接浏览器拖拽上传，支持**盲投收件箱、提取码与配额限制** | `create_drop_link`（仅显示一次） |
 
-> 安全基线：所有 token 仅在 SQLite WAL (`0600`) 存 SHA-256 哈希；提取码使用 PBKDF2-HMAC-SHA256 加盐存储；路径严格相对授权目录隔离，杜绝同名外部文件越权；活跃文档（`.html`/`.svg`/`.js`）禁止内联预览以防 Stored XSS。
+> 安全基线：所有凭据与短读写码仅在 SQLite WAL (`0600`) 存 SHA-256 哈希，短码兑换接口自带防爆破限流（10 次/分钟/IP）并可随时立即吊销；提取码使用 PBKDF2-HMAC-SHA256 加盐存储；路径严格相对授权目录隔离，杜绝同名外部文件越权；活跃文档（`.html`/`.svg`/`.js`）禁止内联预览以防 Stored XSS。
 
 ## 一、准备火山引擎 TOS
 
@@ -120,9 +121,9 @@ uv run rdos download dataset/dataset.tar.gz ./dataset.tar.gz \
 ## 五、MCP 工具一览
 
 - **上传与续传**（PowerUser + Uploader）：`request_upload`、`resume_upload`、`get_part_upload_urls`、`complete_upload`（支持省略 `etags` 自动拉取校验）、`abort_upload`、`list_parts`
-- **浏览与内联小文件**（PowerUser + Uploader）：`list_files`（支持 `query` 搜索）、`stat_file`、`read_text_file`、`write_text_file`（≤512KiB 直接读写，免 `curl`）
+- **浏览与内联小文件**（PowerUser + Uploader）：`list_files`（支持 `query` 搜索）、`stat_file`、`read_text_file`、`write_text_file`（≤512KiB 直接读写，免 `curl`）、`create_directory`
 - **文件管理**（PowerUser）：`get_download_url`、`batch_download_urls`、`copy_file`、`move_file`、`delete_file`、`delete_tree`（需 `confirm=true`）、`list_pending_uploads`、`storage_usage`
-- **授权与审计**（PowerUser）：`create_upload_key`、`create_share_link`（目录/单文件 + 提取码 + 限次）、`create_drop_link`（Web 拖拽上传）、`list_grants`、`revoke_grant`、`query_audit_logs`
+- **授权与审计**（PowerUser）：`create_share_key`（Send Anywhere 风格 6 位短读写码 / 自定义短码）、`create_upload_key`、`create_share_link`（目录/单文件 + 提取码 + 限次）、`create_drop_link`（Web 拖拽盲投）、`list_grants`、`revoke_grant`、`query_audit_logs`
 
 ## 六、运行测试
 

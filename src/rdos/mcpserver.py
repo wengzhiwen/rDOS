@@ -23,17 +23,18 @@ from . import __version__
 from .auth import ROLE_POWER, AuthInfo, current_auth
 from .paths import human_size
 from .service import PlanUploadArgs, Service, ServiceError
-from .store import KIND_DROP, KIND_SHARE
+from .store import KIND_DROP, KIND_SHARE, KIND_SPACE
 
 POWER_INSTRUCTIONS = """rdos 文件暂存交换服务 (poweruser)。
 
 所有文件存于对象存储 (TOS/S3)，大文件上传/下载流量直连对象存储，不经本服务器中转。
 常用流程：
+- 手机/电脑跨端双向快传（Send Anywhere 模式）：create_share_key 生成 6 位短读写码（或自定义短码），用户在 Web GUI 首页输入即可在指定目录任意上传/下载/发文字/管理文件
 - 大文件上传：request_upload 获取直传/分片计划（>5GiB 自动分片；合并时 complete_upload 支持省略 etags 自动拉取校验）
 - 小文件（≤512KiB 配置/脚本/JSON）：可直接用 write_text_file / read_text_file，无需 curl
 - 断点续传：resume_upload 一步查看进度并获取缺失分片 URL
-- 外发给他人下载：create_share_link（支持目录或单文件、提取码、限次下载、随时吊销）或 get_download_url
-- 收取他人文件：create_drop_link（浏览器拖拽上传页，对方无需 MCP）或 create_upload_key（给对方 Agent 使用）"""
+- 外发给他人只读下载：create_share_link（支持目录或单文件、提取码、限次下载、随时吊销）或 get_download_url
+- 收取他人文件：create_share_key（读写空间码）、create_drop_link（只写盲投页）或 create_upload_key（给对方 Agent 使用）"""
 
 UPLOADER_INSTRUCTIONS = """rdos 文件暂存交换服务 (受限上传模式)。
 
@@ -310,6 +311,22 @@ def _build_registry(svc: Service) -> list[_ToolSpec]:
         },
         annotations=_ann("写入小文本文件", idempotent=False),
         handler=h_write_text_file,
+    )
+
+    def h_create_directory(auth: AuthInfo, a: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        created = svc.create_directory(auth, _req_str(a, "path"))
+        return f"目录已创建: {created}/", {"ok": True, "path": created}
+
+    register(
+        name="create_directory",
+        description="在对象存储中创建空目录占位符。",
+        schema={
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "要创建的目录路径"}},
+            "required": ["path"],
+        },
+        annotations=_ann("创建目录", idempotent=True),
+        handler=h_create_directory,
     )
 
     def h_request_upload(auth: AuthInfo, a: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -897,6 +914,58 @@ def _build_registry(svc: Service) -> list[_ToolSpec]:
         power_only=True,
     )
 
+    def h_create_share_key(auth: AuthInfo, a: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        plain_key, web_url, quick_url, g = svc.create_share_key(
+            auth,
+            _opt_str(a, "directory", ""),
+            ttl_minutes=_opt_int(a, "ttl_minutes", 1440),
+            custom_key=_opt_str(a, "custom_key", ""),
+            max_size_mb=_opt_int(a, "max_size_mb", 0),
+            max_total_mb=_opt_int(a, "max_total_mb", 0),
+            max_files=_opt_int(a, "max_files", 0),
+            note=_opt_str(a, "note", ""),
+            allow_root=_opt_bool(a, "allow_root", False),
+        )
+        disp_key = f"{plain_key[:3]} {plain_key[3:]}" if len(plain_key) == 6 and plain_key.isdigit() else plain_key
+        text = (
+            f"Web 读写空间码 (share_key) 已生成（仅显示一次，id={g.id}，有效期至 {_fmt_time(g.expires_at)}）：\n\n"
+            f"    Share Key:  {disp_key}   (原始值: {plain_key})\n"
+            f"    Web 入口:   {web_url}\n"
+            f"    直达快链:   {quick_url}\n\n"
+            f"持有此短码的用户可在手机 (iOS/Android) 或电脑浏览器打开 {web_url} 输入短码，"
+            f"在目录 /{g.directory} 及其子目录内任意上传、下载、快贴文字与管理文件。"
+        )
+        return text, {
+            "id": g.id,
+            "share_key": plain_key,
+            "display_key": disp_key,
+            "web_url": web_url,
+            "quick_url": quick_url,
+            "directory": g.directory,
+            "expires_at": g.expires_at.isoformat(),
+        }
+
+    register(
+        name="create_share_key",
+        description="生成 Send Anywhere 风格的易输入短读写码（默认 6 位纯数字，支持自定义短码）：持有者可在手机/电脑 Web GUI 上任意读写指定目录及其子目录。",
+        schema={
+            "type": "object",
+            "properties": {
+                "directory": {"type": "string", "description": "授权读写的目录路径"},
+                "ttl_minutes": {"type": "integer", "description": "有效时长（分钟），默认 1440 (24h)，最长 43200 (30天)"},
+                "custom_key": {"type": "string", "description": "可选，自定义短码（4~24 位字母数字）；省略则自动生成 6 位数字码"},
+                "max_size_mb": {"type": "integer", "description": "可选，单文件上传上限 (MiB)，0 为不限"},
+                "max_total_mb": {"type": "integer", "description": "可选，累计上传总容量上限 (MiB)，0 为不限"},
+                "max_files": {"type": "integer", "description": "可选，最大上传文件数，0 为不限"},
+                "note": {"type": "string", "description": "备注"},
+                "allow_root": {"type": "boolean", "description": "当 directory 为空（授权整桶读写）时须显式传 true"},
+            },
+        },
+        annotations=_ann("创建短读写码 (Share Key)", idempotent=False),
+        handler=h_create_share_key,
+        power_only=True,
+    )
+
     def h_list_grants(auth: AuthInfo, _a: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         grants = svc.list_grants(auth)
         lines = [
@@ -906,7 +975,14 @@ def _build_registry(svc: Service) -> list[_ToolSpec]:
             "|---|---|---|---|---|---|---|",
         ]
         for g in grants:
-            kind_label = "分享链接" if g.kind == KIND_SHARE else ("Web投放" if g.kind == KIND_DROP else "上传key")
+            if g.kind == KIND_SHARE:
+                kind_label = "只读分享"
+            elif g.kind == KIND_DROP:
+                kind_label = "Web盲投"
+            elif g.kind == KIND_SPACE:
+                kind_label = f"读写码({g.key_hint})" if g.key_hint else "读写码"
+            else:
+                kind_label = "上传key"
             target = g.target_file or ("/" + g.directory if g.directory else "/")
             limits: list[str] = []
             if g.max_size_mb:
@@ -919,7 +995,12 @@ def _build_registry(svc: Service) -> list[_ToolSpec]:
                 limits.append(f"≤{g.max_downloads}次下载")
             if g.has_passcode:
                 limits.append("口令")
-            usage = f"下{g.download_count}" if g.kind == KIND_SHARE else f"传{g.upload_count}/{human_size(g.uploaded_bytes)}"
+            if g.kind == KIND_SHARE:
+                usage = f"下{g.download_count}"
+            elif g.kind == KIND_SPACE:
+                usage = f"传{g.upload_count}/下{g.download_count}"
+            else:
+                usage = f"传{g.upload_count}/{human_size(g.uploaded_bytes)}"
             lines.append(
                 f"| {g.id} | {kind_label} | {_cell(target)} | {_cell(','.join(limits) or '-')} | "
                 f"{usage} | {_fmt_time(g.expires_at)} | {_cell(g.note)} |"
@@ -929,6 +1010,7 @@ def _build_registry(svc: Service) -> list[_ToolSpec]:
                 {
                     "id": g.id,
                     "kind": g.kind,
+                    "key_hint": g.key_hint,
                     "directory": g.directory,
                     "target_file": g.target_file,
                     "note": g.note,
@@ -948,7 +1030,7 @@ def _build_registry(svc: Service) -> list[_ToolSpec]:
 
     register(
         name="list_grants",
-        description="列出所有有效授权（上传 key、Web 分享链接、Web 投放链接，不含密钥明文）。",
+        description="列出所有有效授权（读写码 share_key、上传 key、Web 分享链接、Web 投放链接，不含密钥明文）。",
         schema={"type": "object", "properties": {}},
         annotations=_ann("查看全部有效授权", read_only=True, idempotent=True),
         handler=h_list_grants,
@@ -958,7 +1040,12 @@ def _build_registry(svc: Service) -> list[_ToolSpec]:
     def h_revoke_grant(auth: AuthInfo, a: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         gid = _req_str(a, "id")
         kind = svc.revoke_grant(auth, gid)
-        label = "分享链接" if kind == KIND_SHARE else ("Web 投放链接" if kind == KIND_DROP else "上传 key")
+        label_map = {
+            KIND_SHARE: "分享链接",
+            KIND_DROP: "Web 投放链接",
+            KIND_SPACE: "Web 读写码 (share_key)",
+        }
+        label = label_map.get(kind, "上传 key")
         return f"已吊销该{label} (id={gid})。", {"id": gid, "kind": kind}
 
     register(
