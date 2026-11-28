@@ -62,6 +62,7 @@
   :root { --chrome: var(--surface); --dock: var(--surface); }
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
 html, body {
   margin: 0; padding: 0; min-height: 100dvh;
   background: var(--bg); color: var(--text);
@@ -407,6 +408,49 @@ input, textarea, select {
 }
 .text-editor:focus { border-color: var(--accent); background: var(--surface); }
 
+/* Markdown 排版预览（与分享页一致的渲染服务端输出） */
+.md-view { font-size: 15px; line-height: 1.7; overflow-wrap: anywhere; }
+.md-view > :first-child { margin-top: 0; }
+.md-view > :last-child { margin-bottom: 0; }
+.md-view h1, .md-view h2, .md-view h3, .md-view h4, .md-view h5, .md-view h6 {
+  margin: 1.05em 0 0.45em; line-height: 1.32;
+}
+.md-view h1 { font-size: 1.5em; border-bottom: 1px solid var(--border); padding-bottom: 0.3em; }
+.md-view h2 { font-size: 1.3em; border-bottom: 1px solid var(--border); padding-bottom: 0.25em; }
+.md-view h3 { font-size: 1.14em; }
+.md-view h4 { font-size: 1.02em; }
+.md-view p { margin: 0.6em 0; }
+.md-view a { color: var(--accent); }
+.md-view ul, .md-view ol { margin: 0.5em 0; padding-left: 1.5em; }
+.md-view li { margin: 0.22em 0; }
+.md-view blockquote {
+  margin: 0.7em 0; padding: 0.05em 0.9em; border-left: 3px solid var(--accent);
+  background: var(--surface-2); border-radius: 0 8px 8px 0; color: var(--muted);
+}
+.md-view blockquote p { margin: 0.4em 0; }
+.md-view code {
+  font-family: var(--mono); font-size: 0.88em;
+  background: var(--surface-2); border-radius: 5px; padding: 0.14em 0.4em;
+}
+.md-view pre {
+  margin: 0.7em 0; padding: 12px 14px; background: var(--surface-2); border-radius: 10px;
+  overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.md-view pre code { background: none; padding: 0; font-size: 0.86em; line-height: 1.55; }
+.md-view table {
+  border-collapse: collapse; margin: 0.7em 0; max-width: 100%;
+  display: block; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.md-view th, .md-view td { border: 1px solid var(--border); padding: 6px 11px; font-size: 0.93em; }
+.md-view th { background: var(--surface-2); }
+.md-view img { max-width: 100%; }
+.md-view hr { border: none; border-top: 1px solid var(--border); margin: 1.2em 0; }
+.md-view.src-fallback {
+  white-space: pre-wrap; font-family: var(--mono); font-size: 13.5px; line-height: 1.55;
+  background: var(--surface-2); border-radius: 10px; padding: 12px 14px;
+}
+.md-empty-hint { color: var(--muted); font-size: 14px; text-align: center; padding: 26px 0; margin: 0; }
+
 /* 上传队列条目 */
 .up-item {
   border: 1px solid var(--border); border-radius: 12px; padding: 11px 13px; margin-bottom: 8px;
@@ -661,7 +705,9 @@ input, textarea, select {
     selected: {},    // path -> entry
     uploads: [],
     wakeLock: null,
-    ttlTimer: null
+    ttlTimer: null,
+    // 预览弹层的请求序号：切换/关闭后作废在途响应，防止旧请求污染当前预览
+    pvSeq: 0
   };
 
   /* -------------------- 工具函数 -------------------- */
@@ -736,7 +782,8 @@ input, textarea, select {
     var sh = sc.querySelector("[data-sheet]");
     if (sh) sh.style.transform = "";
     if (id === "previewScrim") {
-      // 停止音视频播放释放移动端解码器
+      // 作废在途文本/Markdown 请求并停止音视频播放释放移动端解码器
+      state.pvSeq++;
       $("pvBody").innerHTML = "";
     }
   }
@@ -1175,6 +1222,7 @@ input, textarea, select {
     if (pk === "video") return "VID";
     if (pk === "audio") return "AUD";
     if (pk === "pdf") return "PDF";
+    if (pk === "markdown") return "MD";
     if (pk === "text") return "TXT";
     var dot = e.name.lastIndexOf(".");
     return dot > 0 ? e.name.slice(dot + 1, dot + 5).toUpperCase() : "FILE";
@@ -1453,6 +1501,7 @@ input, textarea, select {
   }
 
   async function openPreview(e) {
+    var mySeq = ++state.pvSeq;
     $("pvTitle").textContent = e.name;
     var body = $("pvBody"), meta = $("pvMeta"), acts = $("pvActions");
     body.innerHTML = ""; meta.textContent = fmtSize(e.size) + " · " + fmtTime(e.mtime);
@@ -1460,6 +1509,7 @@ input, textarea, select {
     openSheet("previewScrim");
 
     var pk = e.preview_kind;
+    var inlineMax = (state.session && state.session.inline_max_bytes) || 524288;
     if (pk === "image") {
       var stg = document.createElement("div"); stg.className = "preview-stage";
       var img = document.createElement("img"); img.src = dlURL(e.path, "inline"); img.alt = e.name;
@@ -1474,10 +1524,139 @@ input, textarea, select {
       var stgA = document.createElement("div"); stgA.className = "preview-stage";
       var aud = document.createElement("audio"); aud.controls = true; aud.src = dlURL(e.path, "inline");
       stgA.appendChild(aud); body.appendChild(stgA);
-    } else if (pk === "text" && e.size <= ((state.session && state.session.inline_max_bytes) || 524288)) {
+    } else if (pk === "markdown" && e.size <= inlineMax) {
+      // Markdown：默认排版预览；「编辑源码/取消编辑」切换草稿，「保存并预览」提交后同源刷新渲染
+      body.textContent = "正在加载 Markdown…";
+      var mdHtml = "", mdSrc = "", mdHasHtml = false;
+      var viewBox = document.createElement("div");
+      viewBox.className = "md-view";
+      viewBox.hidden = true;
+      var mdEditor = document.createElement("textarea");
+      mdEditor.className = "text-editor";
+      mdEditor.hidden = true;
+      var emptyHint = document.createElement("p");
+      emptyHint.className = "md-empty-hint";
+      emptyHint.hidden = true;
+      emptyHint.textContent = "无可预览内容（空文档） · 可点击「编辑源码」编辑";
+      var mdTogBtn = null, mdSaveBtn = null;
+
+      function fillMdView() {
+        if (mdHasHtml) {
+          // 合法渲染结果（可能为空串，如仅含链接定义的文档）走排版/空提示，不用源码回退
+          viewBox.classList.remove("src-fallback");
+          if (mdHtml) {
+            viewBox.innerHTML = mdHtml;
+            viewBox.querySelectorAll("a").forEach(function (a) {
+              a.target = "_blank";
+              a.rel = "noopener noreferrer";
+            });
+          } else {
+            viewBox.textContent = "";
+          }
+        } else if (mdSrc) {
+          // 仅当服务端未提供渲染结果字段时才回退纯源码展示
+          viewBox.classList.add("src-fallback");
+          viewBox.textContent = mdSrc;
+        }
+      }
+
+      function setMdMode(editing) {
+        mdEditor.hidden = !editing;
+        if (editing) {
+          viewBox.hidden = true;
+          emptyHint.hidden = true;
+        } else if (mdHasHtml) {
+          viewBox.hidden = !mdHtml;
+          emptyHint.hidden = !!mdHtml;
+        } else {
+          viewBox.hidden = !mdSrc;
+          emptyHint.hidden = !!mdSrc;
+        }
+        if (mdSaveBtn) mdSaveBtn.hidden = !editing;
+        if (mdTogBtn) mdTogBtn.textContent = editing ? "取消编辑" : "编辑源码";
+      }
+
+      // 弹层整个请求链（含保存后的刷新）都以打开时的 mySeq 判定，
+      // 关闭 A 打开 B 后，A 的迟到响应不会覆盖 B 的内容
+      async function loadMd() {
+        try {
+          var tj = await apiJSON("/api/space/text?key=" + encodeURIComponent(e.path));
+          if (mySeq !== state.pvSeq) return false;
+          mdHasHtml = typeof tj.html === "string";
+          mdHtml = mdHasHtml ? tj.html : "";
+          mdSrc = tj.content || "";
+          mdEditor.value = mdSrc;
+          meta.textContent = fmtSize(e.size) + " · " + fmtTime(e.mtime) +
+            (tj.sha256 ? (" · SHA-256: " + tj.sha256.slice(0, 16) + "…") : "");
+          body.textContent = "";
+          body.appendChild(viewBox);
+          body.appendChild(emptyHint);
+          body.appendChild(mdEditor);
+          fillMdView();
+          setMdMode(false); // 默认预览态；空文档显示提示，可继续编辑
+          return true;
+        } catch (err) {
+          if (mySeq !== state.pvSeq) return false;
+          body.textContent = "无法读取 Markdown: " + err.message;
+          return false;
+        }
+      }
+
+      var mdOk = await loadMd();
+      if (mySeq !== state.pvSeq) return;
+      if (mdOk) {
+        mdTogBtn = document.createElement("button");
+        mdTogBtn.className = "btn soft press";
+        mdTogBtn.onclick = function () {
+          if (mdEditor.hidden) {
+            mdEditor.value = mdSrc; // 从已保存源码开始编辑
+            setMdMode(true);
+            setTimeout(function () { try { mdEditor.focus(); } catch (_) {} }, 60);
+          } else {
+            mdEditor.value = mdSrc; // 取消编辑：丢弃未保存草稿
+            fillMdView();
+            setMdMode(false); // 恢复已保存的排版，绝不把草稿写回 mdSrc
+          }
+        };
+        acts.appendChild(mdTogBtn);
+
+        var mdCopyBtn = document.createElement("button");
+        mdCopyBtn.className = "btn press";
+        mdCopyBtn.textContent = "复制源码";
+        mdCopyBtn.onclick = function () {
+          copyText(mdEditor.hidden ? mdSrc : mdEditor.value, "已复制 Markdown 源码");
+        };
+        acts.appendChild(mdCopyBtn);
+
+        mdSaveBtn = document.createElement("button");
+        mdSaveBtn.className = "btn primary press";
+        mdSaveBtn.textContent = "保存并预览";
+        mdSaveBtn.hidden = true; // 仅编辑态可见
+        mdSaveBtn.onclick = async function () {
+          mdSaveBtn.disabled = true;
+          try {
+            await apiJSON("/api/space/text", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ directory: dirOf(e.path), filename: e.name, content: mdEditor.value, allow_overwrite: true })
+            });
+            toast("已保存修改");
+            loadList(false);
+            if (mySeq === state.pvSeq) await loadMd(); // 同源 GET 刷新渲染并回到预览态
+          } catch (err) {
+            toast(err.message, true);
+          } finally {
+            mdSaveBtn.disabled = false;
+          }
+        };
+        acts.appendChild(mdSaveBtn);
+        setMdMode(false);
+      }
+    } else if (pk === "text" && e.size <= inlineMax) {
       body.textContent = "正在加载文本…";
       try {
         var tj = await apiJSON("/api/space/text?key=" + encodeURIComponent(e.path));
+        if (mySeq !== state.pvSeq) return;
         body.innerHTML = "";
         var ta = document.createElement("textarea");
         ta.className = "text-editor";
@@ -1507,13 +1686,18 @@ input, textarea, select {
         };
         acts.appendChild(saveBtn);
       } catch (err) {
+        if (mySeq !== state.pvSeq) return;
         body.textContent = "无法内联读取: " + err.message;
       }
     } else {
       var box = document.createElement("div");
       box.className = "preview-stage";
       box.style.padding = "32px 16px";
-      box.textContent = pk === "pdf" ? "PDF 文档 · 可点击下方按钮在新标签预览或下载" : "二进制文件 · 点击下方按钮直连高速下载";
+      if (pk === "text" || pk === "markdown") {
+        box.textContent = "文件较大（" + fmtSize(e.size) + "），超过在线预览大小上限，请下载后查看";
+      } else {
+        box.textContent = pk === "pdf" ? "PDF 文档 · 可点击下方按钮在新标签预览或下载" : "二进制文件 · 点击下方按钮直连高速下载";
+      }
       body.appendChild(box);
       if (pk === "pdf") {
         var openPdf = document.createElement("a");

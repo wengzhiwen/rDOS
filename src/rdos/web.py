@@ -14,6 +14,7 @@ from starlette.routing import Route
 
 from . import __version__
 from .auth import ROLE_DROP, ROLE_SHARE, ROLE_SPACE, AuthInfo, SlidingWindowRateLimiter, extract_client_ip
+from .markdown import render_markdown
 from .paths import (
     base_name,
     content_disposition,
@@ -522,16 +523,20 @@ def build_web_routes(svc: Service) -> list[Route]:
             content, fi = await anyio.to_thread.run_sync(svc.read_text_file, auth, key)
         except ServiceError as exc:
             return _json_response({"error": str(exc)}, _status_for_error(exc))
-        return _json_response(
-            {
-                "path": fi.path,
-                "name": base_name(fi.path),
-                "size": fi.size,
-                "sha256": fi.sha256,
-                "mtime": fi.mtime.isoformat() if fi.mtime else None,
-                "content": content,
-            }
-        )
+        payload: dict[str, Any] = {
+            "path": fi.path,
+            "name": base_name(fi.path),
+            "size": fi.size,
+            "sha256": fi.sha256,
+            "mtime": fi.mtime.isoformat() if fi.mtime else None,
+            "content": content,
+        }
+        if preview_kind(fi.path, fi.content_type) == "markdown":
+            try:
+                payload["html"] = await anyio.to_thread.run_sync(render_markdown, content)
+            except Exception:
+                pass  # 渲染异常时退回纯源码展示
+        return _json_response(payload)
 
     async def space_text_post(request: Request) -> Response:
         _, auth, err_resp = await _require_space(request)
@@ -701,6 +706,7 @@ def build_web_routes(svc: Service) -> list[Route]:
                     "sha256": fi.sha256,
                     "mtime": fi.mtime.isoformat() if fi.mtime else None,
                     "previewable": is_safe_inline_preview(fi.path, fi.content_type),
+                    "preview_kind": preview_kind(fi.path, fi.content_type),
                 }
             except ServiceError as exc:
                 return _json_response({"error": str(exc)}, _status_for_error(exc))
@@ -732,6 +738,7 @@ def build_web_routes(svc: Service) -> list[Route]:
                 "size": e.size,
                 "mtime": e.mtime.isoformat() if e.mtime else None,
                 "previewable": False if e.is_dir else is_safe_inline_preview(e.name),
+                "preview_kind": "none" if e.is_dir else preview_kind(e.name),
             }
             for e in res.entries
         ]
@@ -802,6 +809,64 @@ def build_web_routes(svc: Service) -> list[Route]:
             return _json_response({"error": "key 无效"}, 400)
         mode = request.query_params.get("mode", "att")
         return await _perform_share_download(request, grant, key, mode)
+
+    async def share_text(request: Request) -> Response:
+        """Markdown 同源预览：复用分享授权/提取码/下载配额，单文件分享强制绑定目标。"""
+        token = request.path_params["token"]
+        grant = await anyio.to_thread.run_sync(_share_grant, token)
+        if grant is None:
+            return _json_response({"error": "分享链接无效或已过期"}, 401)
+        if not _is_passcode_satisfied(request, svc.cfg.api_key, grant):
+            return _json_response({"error": "请先输入提取码解锁"}, 403)
+        # 快速路径：刚取到的 grant 显示配额已耗尽时直接拒绝，不必读对象存储；
+        # 真正的原子计数仍在成功返回前由 consume_download 完成
+        if grant.max_downloads > 0 and grant.download_count >= grant.max_downloads:
+            return _json_response({"error": "该分享链接已达到最大下载次数或已失效"}, 410)
+        key = request.query_params.get("key", "")
+        if grant.is_single_file:
+            # 单文件分享只允许读取绑定目标本身，忽略任何入参
+            key = base_name(grant.target_file)
+        elif not key.strip():
+            return _json_response({"error": "key 无效"}, 400)
+
+        auth = _share_auth(grant, _client_ip(request))
+        try:
+            content, fi = await anyio.to_thread.run_sync(svc.read_text_file, auth, key)
+        except ServiceError as exc:
+            return _json_response({"error": str(exc)}, _status_for_error(exc))
+        if preview_kind(fi.path, fi.content_type) != "markdown":
+            return _json_response({"error": "该文件不是 Markdown 文本，无法在线预览"}, 400)
+
+        # 读取、校验、渲染全部成功后才原子扣次与审计，避免渲染失败也消耗下载次数
+        try:
+            md_html = await anyio.to_thread.run_sync(render_markdown, content)
+        except Exception as exc:
+            return _json_response({"error": f"Markdown 渲染失败: {exc}"}, 500)
+
+        allowed = await anyio.to_thread.run_sync(svc.store.consume_download, grant.id)
+        if not allowed:
+            return _json_response({"error": "该分享链接已达到最大下载次数或已失效"}, 410)
+
+        abs_p = grant.target_file if grant.is_single_file else svc.abs_file_path(auth, key)
+        await anyio.to_thread.run_sync(
+            lambda: svc.store.record_audit(
+                actor_role=ROLE_SHARE,
+                key_id=grant.id,
+                client_ip=auth.client_ip,
+                action="share_download",
+                target_path=abs_p,
+                detail="mode=md_preview",
+            )
+        )
+        # 只读弹层仅返回 UI 真正需要的字段（源码内容不下发）
+        return _json_response(
+            {
+                "name": base_name(fi.path),
+                "size": fi.size,
+                "mtime": fi.mtime.isoformat() if fi.mtime else None,
+                "html": md_html,
+            }
+        )
 
     async def direct_short_download(request: Request) -> Response:
         token = request.path_params["token"]
@@ -1069,6 +1134,7 @@ def build_web_routes(svc: Service) -> list[Route]:
         Route("/api/share/{token:str}/meta", share_meta, methods=["GET"]),
         Route("/api/share/{token:str}/list", share_list, methods=["GET"]),
         Route("/api/share/{token:str}/download", share_download, methods=["GET"]),
+        Route("/api/share/{token:str}/text", share_text, methods=["GET"]),
         Route("/u/{token:str}", drop_page, methods=["GET"]),
         Route("/api/drop/{token:str}/unlock", drop_unlock, methods=["POST"]),
         Route("/api/drop/{token:str}/meta", drop_meta, methods=["GET"]),

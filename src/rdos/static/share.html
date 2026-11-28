@@ -140,6 +140,66 @@ button.cell-main { border: none; background: none; color: var(--text); text-alig
 .more:disabled { opacity: 0.55; cursor: wait; }
 footer { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: center; }
 
+/* Markdown 弹层预览（原生 dialog：背景自动 inert，焦点被困在弹层内） */
+#mdDialog {
+  width: min(calc(100vw - 36px), 780px); max-height: min(88dvh, 940px);
+  border: none; border-radius: 16px; padding: 0;
+  background: var(--card); color: var(--text);
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.3);
+  display: none; flex-direction: column; overflow: hidden;
+}
+#mdDialog[open] { display: flex; }
+#mdDialog::backdrop { background: rgba(15, 23, 42, 0.52); }
+.md-head {
+  display: flex; align-items: center; gap: 10px;
+  padding: 13px 18px; border-bottom: 1px solid var(--line);
+}
+.md-head h2 { font-size: 15.5px; font-weight: 650; margin: 0; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.md-body-host { overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 4px 18px 14px; }
+.md-meta { margin: 8px 0 4px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.md-actions {
+  display: flex; gap: 8px; flex-wrap: wrap;
+  padding: 11px 18px 14px; border-top: 1px solid var(--line);
+}
+.md-msg { color: var(--muted); font-size: 14px; text-align: center; padding: 36px 12px; overflow-wrap: anywhere; }
+
+.md-view { font-size: 15px; line-height: 1.7; overflow-wrap: anywhere; }
+.md-view > :first-child { margin-top: 0; }
+.md-view > :last-child { margin-bottom: 0; }
+.md-view h1, .md-view h2, .md-view h3, .md-view h4, .md-view h5, .md-view h6 {
+  margin: 1.05em 0 0.45em; line-height: 1.32;
+}
+.md-view h1 { font-size: 1.5em; border-bottom: 1px solid var(--line); padding-bottom: 0.3em; }
+.md-view h2 { font-size: 1.3em; border-bottom: 1px solid var(--line); padding-bottom: 0.25em; }
+.md-view h3 { font-size: 1.14em; }
+.md-view h4 { font-size: 1.02em; }
+.md-view p { margin: 0.6em 0; }
+.md-view a { color: var(--accent); }
+.md-view ul, .md-view ol { margin: 0.5em 0; padding-left: 1.5em; }
+.md-view li { margin: 0.22em 0; }
+.md-view blockquote {
+  margin: 0.7em 0; padding: 0.05em 0.9em; border-left: 3px solid var(--accent);
+  background: var(--sub); border-radius: 0 8px 8px 0; color: var(--muted);
+}
+.md-view blockquote p { margin: 0.4em 0; }
+.md-view code {
+  font-family: var(--mono); font-size: 0.88em;
+  background: var(--sub); border-radius: 5px; padding: 0.14em 0.4em;
+}
+.md-view pre {
+  margin: 0.7em 0; padding: 12px 14px; background: var(--sub); border-radius: 10px;
+  overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.md-view pre code { background: none; padding: 0; font-size: 0.86em; line-height: 1.55; }
+.md-view table {
+  border-collapse: collapse; margin: 0.7em 0; max-width: 100%;
+  display: block; overflow-x: auto; -webkit-overflow-scrolling: touch;
+}
+.md-view th, .md-view td { border: 1px solid var(--line); padding: 6px 11px; font-size: 0.93em; }
+.md-view th { background: var(--sub); }
+.md-view img { max-width: 100%; }
+.md-view hr { border: none; border-top: 1px solid var(--line); margin: 1.2em 0; }
+
 @media (max-width: 640px) {
   .wrap { padding: 12px 10px 48px; }
   .card { margin-top: 10px; }
@@ -156,6 +216,10 @@ footer { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: cen
   .sortbtn { padding: 7px 12px; min-height: 36px; }
   #q { min-width: 120px; }
   .input { font-size: 16px; }
+  #mdDialog {
+    width: 100%; max-width: 100%; max-height: 92dvh;
+    margin: auto auto 0; border-radius: 16px 16px 0 0;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .spin { animation-duration: 2.5s; }
@@ -219,6 +283,19 @@ footer { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: cen
 
   <footer>由 rDOS 提供 · 文件直连对象存储下载</footer>
 </div>
+
+<!-- Markdown 当前页弹层预览（原生 dialog：不导航、不开新标签、不触发下载） -->
+<dialog id="mdDialog" aria-label="Markdown 预览">
+  <div class="md-head">
+    <h2 id="mdTitle">预览</h2>
+    <button type="button" class="btn" id="mdClose">关闭</button>
+  </div>
+  <div class="md-body-host">
+    <p class="md-meta" id="mdMeta"></p>
+    <div id="mdBody"></div>
+  </div>
+  <div class="md-actions" id="mdActions"></div>
+</dialog>
 <script>
 (function () {
   "use strict";
@@ -294,6 +371,113 @@ footer { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: cen
     } else {
       window.prompt("复制下载命令：", cmd);
     }
+  }
+
+  // ---------- Markdown 弹层预览（同源 /text 接口，取消旧请求防止污染当前预览） ----------
+  var mdPrev = { seq: 0, ctrl: null, lastFocus: null };
+
+  function hardenMdLinks(root) {
+    root.querySelectorAll("a").forEach(function (a) {
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+    });
+  }
+
+  function showMdMsg(host, text) {
+    host.textContent = "";
+    var d = document.createElement("div");
+    d.className = "md-msg";
+    d.textContent = text;
+    host.appendChild(d);
+  }
+
+  function mdErrMsg(res) {
+    if (res.status === 413) return "文件超过在线预览大小上限，请下载后查看";
+    if (res.status === 401) return "分享链接无效或已过期";
+    if (res.status === 410) return (res.j && res.j.error) || "该分享链接已达到最大下载次数或已失效";
+    return (res.j && res.j.error) || "加载失败，请关闭后重试";
+  }
+
+  function cleanupMdPreview() {
+    mdPrev.seq++;
+    if (mdPrev.ctrl) { mdPrev.ctrl.abort(); mdPrev.ctrl = null; }
+    $("mdBody").textContent = "";
+    $("mdMeta").textContent = "";
+    var lf = mdPrev.lastFocus;
+    mdPrev.lastFocus = null;
+    if (lf && lf.focus) {
+      try { lf.focus(); } catch (_) {}
+    }
+  }
+
+  function openMdPreview(name, key, size) {
+    var seq = ++mdPrev.seq;
+    if (mdPrev.ctrl) { mdPrev.ctrl.abort(); mdPrev.ctrl = null; }
+    var ctrl = new AbortController();
+    mdPrev.ctrl = ctrl;
+    mdPrev.lastFocus = document.activeElement;
+    $("mdTitle").textContent = name;
+    $("mdMeta").textContent = size != null ? fmtSize(size) : "";
+    var acts = $("mdActions");
+    acts.textContent = "";
+    var dl = document.createElement("a");
+    dl.className = "btn soft";
+    dl.textContent = "下载文件";
+    dl.href = dlURL(key, "att");
+    acts.appendChild(dl);
+    var host = $("mdBody");
+    host.textContent = "";
+    var loading = document.createElement("div");
+    loading.className = "md-msg";
+    var spin = document.createElement("span");
+    spin.className = "spin";
+    spin.setAttribute("aria-hidden", "true");
+    loading.appendChild(spin);
+    loading.appendChild(document.createTextNode("正在加载 Markdown…"));
+    host.appendChild(loading);
+    var dlg = $("mdDialog");
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    else dlg.setAttribute("open", "");
+    try { $("mdClose").focus(); } catch (_) {}
+
+    fetch(api("/text?key=" + encodeURIComponent(key)), { signal: ctrl.signal })
+      .then(function (r) {
+        return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; });
+      })
+      .then(function (res) {
+        if (seq !== mdPrev.seq) return;
+        if (!res.ok) { showMdMsg(host, mdErrMsg(res)); return; }
+        var j = res.j;
+        var bits = [];
+        if (j.size != null) bits.push(fmtSize(j.size));
+        if (j.mtime) bits.push("修改时间 " + fmtTime(j.mtime));
+        $("mdMeta").textContent = bits.join(" · ");
+        host.textContent = "";
+        if (j.html) {
+          var box = document.createElement("div");
+          box.className = "md-view";
+          box.innerHTML = j.html;
+          hardenMdLinks(box);
+          host.appendChild(box);
+        } else {
+          showMdMsg(host, "（空文档）");
+        }
+      })
+      .catch(function (err) {
+        if (err && err.name === "AbortError") return;
+        if (seq !== mdPrev.seq) return;
+        showMdMsg(host, "网络错误，请关闭后重试");
+      });
+  }
+
+  function closeMdPreview() {
+    var dlg = $("mdDialog");
+    if (typeof dlg.close === "function" && dlg.open) {
+      dlg.close(); // 'close' 事件中统一清理并还原焦点
+      return;
+    }
+    dlg.removeAttribute("open"); // 降级路径同样确保清理 open 属性
+    cleanupMdPreview();
   }
 
   function renderCrumbs() {
@@ -432,7 +616,12 @@ footer { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: cen
       var acts = document.createElement("span");
       acts.className = "cell acts";
       if (!e.is_dir) {
-        if (e.previewable) {
+        if (e.preview_kind === "markdown") {
+          var prevMd = document.createElement("button");
+          prevMd.type = "button"; prevMd.className = "btn"; prevMd.textContent = "预览";
+          prevMd.onclick = function () { openMdPreview(e.name, e.path, e.size); };
+          acts.appendChild(prevMd);
+        } else if (e.previewable) {
           var prev = document.createElement("a");
           prev.className = "btn"; prev.textContent = "预览";
           prev.href = dlURL(e.path, "inline"); prev.target = "_blank"; prev.rel = "noopener noreferrer";
@@ -624,7 +813,12 @@ footer { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: cen
     var dl = document.createElement("a");
     dl.className = "btn primary"; dl.textContent = "立即下载"; dl.href = dlURL(f.path, "att");
     acts.appendChild(dl);
-    if (f.previewable) {
+    if (f.preview_kind === "markdown") {
+      var prevMd = document.createElement("button");
+      prevMd.type = "button"; prevMd.className = "btn"; prevMd.textContent = "在线预览";
+      prevMd.onclick = function () { openMdPreview(f.name, f.path, f.size); };
+      acts.appendChild(prevMd);
+    } else if (f.previewable) {
       var prev = document.createElement("a");
       prev.className = "btn"; prev.textContent = "在线预览";
       prev.href = dlURL(f.path, "inline"); prev.target = "_blank"; prev.rel = "noopener noreferrer";
@@ -747,6 +941,11 @@ footer { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: cen
   });
 
   $("errorRetry").addEventListener("click", function () { boot(); });
+  $("mdClose").addEventListener("click", closeMdPreview);
+  $("mdDialog").addEventListener("close", cleanupMdPreview);
+  $("mdDialog").addEventListener("click", function (ev) {
+    if (ev.target === $("mdDialog")) closeMdPreview(); // 点击遮罩关闭
+  });
   $("q").addEventListener("input", function () { if (state.listState === "ready") renderRows(); });
   $("more").addEventListener("click", function () { if (state.cont && !state.loading) load(true); });
   document.querySelectorAll(".sortbtn").forEach(function (b) {

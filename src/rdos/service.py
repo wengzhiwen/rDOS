@@ -394,7 +394,15 @@ class Service:
     ) -> tuple[str, FileInfo]:
         if auth.grant is not None and auth.grant.blind:
             raise PermissionDeniedError("盲投授权不支持读取文件内容")
-        abs_p = self.abs_file_path(auth, path)
+        if auth.grant is not None and auth.grant.is_single_file:
+            # 单文件授权强制绑定目标：绝不按任意入参做目录相对拼接读到兄弟文件
+            target = auth.grant.target_file
+            req_name = base_name(path.strip()) if path.strip() else base_name(target)
+            if req_name != base_name(target):
+                raise NotFoundError(f"文件不存在: {path}")
+            abs_p = target
+        else:
+            abs_p = self.abs_file_path(auth, path)
         cap = min(max_bytes or self.cfg.inline_text_max_bytes, self.cfg.inline_text_max_bytes)
         try:
             raw, fi = self.os.get_bytes(abs_p, max_bytes=cap)

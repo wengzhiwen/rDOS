@@ -210,6 +210,10 @@ def is_safe_inline_preview(filename: str, content_type: str = "") -> bool:
     return preview_kind(filename, content_type) != "none"
 
 
+_MARKDOWN_EXTS = frozenset({".md", ".markdown"})
+# 这些存储 MIME 视为 Markdown 文本：空/未知、显式 octet-stream 与常见文本类型
+_MARKDOWN_MIMES = frozenset({"", "application/octet-stream", "text/markdown", "text/plain", "text/x-markdown"})
+
 _TEXT_PREVIEW_EXTS = frozenset(
     {
         ".txt",
@@ -250,12 +254,16 @@ _TEXT_PREVIEW_EXTS = frozenset(
 
 
 def preview_kind(filename: str, content_type: str = "") -> str:
-    """返回安全预览类别：image | video | audio | pdf | text | none（HTML/SVG/JS/XML 一律返回 none）。"""
+    """返回安全预览类别：image | video | audio | pdf | text | markdown | none（HTML/SVG/JS/XML 一律返回 none）。"""
     _, ext = os.path.splitext(filename.lower())
     if ext in _UNSAFE_INLINE_EXTS:
         return "none"
 
     mime = (content_type or "").split(";", 1)[0].strip().lower()
+    # .md/.markdown（大小写不限）：空 MIME 与显式 octet-stream 直接按扩展名判定，避免受平台 mimetypes 注册表影响
+    if ext in _MARKDOWN_EXTS and mime in _MARKDOWN_MIMES:
+        return "markdown"
+
     if not mime or mime == "application/octet-stream":
         guessed, _ = mimetypes.guess_type(filename)
         mime = (guessed or "").lower()
