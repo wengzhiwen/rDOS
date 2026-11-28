@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>文件投递上传 · rDOS</title>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --text: #1a1d21; --muted: #6b7280;
+  --border: #e4e7eb; --accent: #2563eb; --accent-weak: #eff4ff;
+  --danger: #b91c1c; --ok: #047857;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101418; --card: #181d23; --text: #e6e9ec; --muted: #9aa3af;
+    --border: #262d36; --accent: #60a5fa; --accent-weak: #1b2735;
+    --danger: #f87171; --ok: #34d399;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+.wrap { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; }
+header h1 { font-size: 18px; margin: 0 0 4px; font-weight: 600; }
+.meta { color: var(--muted); font-size: 13px; margin: 0; word-break: break-all; }
+.card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; margin-top: 16px; padding: 20px; }
+.banner { border-radius: 12px; padding: 14px 18px; margin-top: 16px; font-size: 14px; border: 1px solid var(--border); background: var(--card); }
+.banner.err { color: var(--danger); }
+.banner.ok { color: var(--ok); }
+.dropzone {
+  border: 2px dashed var(--border); border-radius: 12px; padding: 40px 20px;
+  text-align: center; cursor: pointer; transition: border-color .15s, background .15s;
+}
+.dropzone.over { border-color: var(--accent); background: var(--accent-weak); }
+.btn { display: inline-block; border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px; font-size: 14px; color: var(--accent); background: var(--card); cursor: pointer; }
+.btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.input { border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 8px; padding: 7px 10px; font-size: 14px; outline: none; }
+.queue { margin-top: 16px; display: flex; flex-direction: column; gap: 10px; }
+.item { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.item-top { display: flex; justify-content: space-between; gap: 8px; align-items: center; font-size: 14px; }
+.item-name { font-weight: 500; word-break: break-all; }
+.item-status { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.item-status.ok { color: var(--ok); }
+.item-status.err { color: var(--danger); }
+.bar-bg { height: 6px; border-radius: 99px; background: var(--border); margin-top: 8px; overflow: hidden; }
+.bar-fill { height: 100%; width: 0%; background: var(--accent); transition: width .12s linear; }
+footer { margin-top: 16px; color: var(--muted); font-size: 12px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>文件投递上传</h1>
+    <p class="meta" id="meta">正在加载…</p>
+  </header>
+  <div id="banner"></div>
+
+  <div class="card" id="lockCard" style="display:none">
+    <div>此上传链接已受提取码保护，请输入提取码：</div>
+    <form id="lockForm" style="display:flex;gap:10px;margin-top:12px">
+      <input class="input" id="passcode" type="password" placeholder="输入提取码" required autocomplete="off">
+      <button class="btn primary" type="submit" id="unlockBtn">解锁</button>
+    </form>
+  </div>
+
+  <div class="card" id="uploaderCard" style="display:none">
+    <div class="dropzone" id="dz">
+      <div style="font-size:15px;font-weight:500">拖拽文件到此处，或点击选择文件</div>
+      <div class="meta" style="margin-top:6px" id="limits"></div>
+      <input id="picker" type="file" multiple style="display:none">
+    </div>
+    <div style="margin-top:12px;display:flex;gap:12px;align-items:center;font-size:13px;color:var(--muted)">
+      <label><input type="checkbox" id="overwrite"> 允许覆盖同名文件</label>
+    </div>
+    <div class="queue" id="queue"></div>
+  </div>
+
+  <footer>由 rDOS 提供 · 文件直连对象存储上传，不经服务器中转</footer>
+</div>
+<script>
+(function () {
+  "use strict";
+  var m = location.pathname.match(/^(.*)\/u\/([^/]+)\/?$/);
+  var basePath = m ? m[1] : "";
+  var token = m ? decodeURIComponent(m[2]) : "";
+  var $ = function (id) { return document.getElementById(id); };
+
+  function api(sub) { return basePath + "/api/drop/" + encodeURIComponent(token) + sub; }
+  function fmtSize(n) {
+    if (n < 1024) return n + " B";
+    var u = ["B", "KiB", "MiB", "GiB", "TiB"], f = n, i = 0;
+    while (f >= 1024 && i < u.length - 1) { f /= 1024; i++; }
+    return f.toFixed(1) + " " + u[i];
+  }
+  function fmtTime(iso) {
+    var d = new Date(iso);
+    if (isNaN(d)) return "-";
+    var p = function (x) { return (x < 10 ? "0" : "") + x; };
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+  function banner(text, cls) {
+    var b = $("banner");
+    b.textContent = "";
+    if (!text) return;
+    var d = document.createElement("div");
+    d.className = "banner " + (cls || "err");
+    d.textContent = text;
+    b.appendChild(d);
+  }
+
+  function xhrPut(url, blob, headers, onProgress) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open("PUT", url, true);
+      Object.keys(headers || {}).forEach(function (k) {
+        if (k.toLowerCase() !== "content-length") xhr.setRequestHeader(k, headers[k]);
+      });
+      xhr.upload.onprogress = function (ev) {
+        if (ev.lengthComputable && onProgress) onProgress(ev.loaded, ev.total);
+      };
+      xhr.onload = function () {
+        if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.getResponseHeader("ETag") || "");
+        else reject(new Error("对象存储返回 HTTP " + xhr.status));
+      };
+      xhr.onerror = function () { reject(new Error("直连对象存储失败（请确认桶已配置 CORS PUT 规则）")); };
+      xhr.send(blob);
+    });
+  }
+
+  async function postJSON(sub, payload) {
+    var r = await fetch(api(sub), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    var j = await r.json();
+    if (!r.ok) throw new Error(j.error || ("请求失败 " + r.status));
+    return j;
+  }
+
+  async function uploadFile(file) {
+    var item = document.createElement("div");
+    item.className = "item";
+    var top = document.createElement("div");
+    top.className = "item-top";
+    var nm = document.createElement("span");
+    nm.className = "item-name";
+    nm.textContent = file.name + " (" + fmtSize(file.size) + ")";
+    var st = document.createElement("span");
+    st.className = "item-status";
+    st.textContent = "规划中…";
+    top.appendChild(nm); top.appendChild(st);
+    var bg = document.createElement("div"); bg.className = "bar-bg";
+    var fill = document.createElement("div"); fill.className = "bar-fill";
+    bg.appendChild(fill);
+    item.appendChild(top); item.appendChild(bg);
+    $("queue").prepend(item);
+
+    var uploadId = "";
+    try {
+      var plan = await postJSON("/plan", {
+        filename: file.name,
+        size_bytes: file.size,
+        content_type: file.type || "application/octet-stream",
+        allow_overwrite: $("overwrite").checked
+      });
+      if (plan.mode === "direct") {
+        st.textContent = "上传中 0%";
+        await xhrPut(plan.url, file, plan.required_headers || {}, function (loaded, total) {
+          var pct = Math.min(100, Math.round(loaded * 100 / Math.max(1, total)));
+          fill.style.width = pct + "%";
+          st.textContent = "上传中 " + pct + "%";
+        });
+      } else {
+        uploadId = plan.upload_id;
+        var partSize = plan.part_size;
+        var count = plan.part_count;
+        var urlMap = {};
+        (plan.part_urls || []).forEach(function (u, i) { urlMap[i + 1] = u; });
+        for (var p = 1; p <= count; p++) {
+          if (!urlMap[p]) {
+            var batch = [];
+            for (var k = p; k <= Math.min(count, p + 99); k++) batch.push(k);
+            var res = await postJSON("/part-urls", { filename: file.name, upload_id: uploadId, part_numbers: batch });
+            (res.parts || []).forEach(function (x) { urlMap[x.part] = x.url; });
+          }
+          var start = (p - 1) * partSize;
+          var end = Math.min(file.size, start + partSize);
+          var blob = file.slice(start, end);
+          st.textContent = "上传分片 " + p + "/" + count;
+          await xhrPut(urlMap[p], blob, {}, function (loaded) {
+            var pct = Math.min(99, Math.round((start + loaded) * 100 / Math.max(1, file.size)));
+            fill.style.width = pct + "%";
+          });
+        }
+        st.textContent = "合并分片中…";
+        await postJSON("/complete", { filename: file.name, upload_id: uploadId });
+      }
+      fill.style.width = "100%";
+      st.className = "item-status ok";
+      st.textContent = "上传成功";
+    } catch (err) {
+      if (uploadId) {
+        postJSON("/abort", { filename: file.name, upload_id: uploadId }).catch(function () {});
+      }
+      st.className = "item-status err";
+      st.textContent = err.message || "上传失败";
+    }
+  }
+
+  function handleFiles(files) {
+    Array.from(files || []).forEach(function (f) { uploadFile(f); });
+  }
+
+  function boot() {
+    banner("");
+    $("lockCard").style.display = "none";
+    $("uploaderCard").style.display = "none";
+    fetch(api("/meta")).then(function (r) {
+      return r.json().then(function (j) { return { ok: r.ok, j: j }; });
+    }).then(function (res) {
+      if (!res.ok) { $("meta").textContent = ""; banner(res.j.error || "上传链接无效或已过期"); return; }
+      var j = res.j;
+      if (j.locked) {
+        $("meta").textContent = "有效期至 " + fmtTime(j.expires_at);
+        $("lockCard").style.display = "block";
+        $("passcode").focus();
+        return;
+      }
+      var parts = ["目标目录: " + (j.root || "（根目录）"), "有效期至 " + fmtTime(j.expires_at)];
+      if (j.blind) parts.push("盲投模式");
+      if (j.note) parts.push(j.note);
+      $("meta").textContent = parts.join(" · ");
+      var lim = [];
+      if (j.max_size_mb) lim.push("单文件 ≤ " + j.max_size_mb + " MiB");
+      if (j.max_total_mb) lim.push("总容量 ≤ " + j.max_total_mb + " MiB");
+      if (j.max_files) lim.push("最多 " + j.max_files + " 个文件");
+      $("limits").textContent = lim.length ? lim.join(" · ") : "支持大文件自动分片上传";
+      $("uploaderCard").style.display = "block";
+    }).catch(function () { banner("无法连接服务"); });
+  }
+
+  $("lockForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    $("unlockBtn").disabled = true;
+    postJSON("/unlock", { passcode: $("passcode").value }).then(function () {
+      $("unlockBtn").disabled = false;
+      boot();
+    }).catch(function (err) {
+      $("unlockBtn").disabled = false;
+      banner(err.message || "提取码错误");
+    });
+  });
+
+  var dz = $("dz"), picker = $("picker");
+  dz.addEventListener("click", function () { picker.click(); });
+  picker.addEventListener("change", function () { handleFiles(picker.files); picker.value = ""; });
+  dz.addEventListener("dragover", function (ev) { ev.preventDefault(); dz.classList.add("over"); });
+  dz.addEventListener("dragleave", function () { dz.classList.remove("over"); });
+  dz.addEventListener("drop", function (ev) { ev.preventDefault(); dz.classList.remove("over"); handleFiles(ev.dataTransfer.files); });
+
+  boot();
+})();
+</script>
+</body>
+</html>

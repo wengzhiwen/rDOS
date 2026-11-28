@@ -1,0 +1,644 @@
+"""SQLite (WAL) 状态存储：授权凭据、在途上传追踪、文件过期计划与审计日志。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import os
+import secrets
+import sqlite3
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Literal
+
+GrantKind = Literal["upload", "share", "drop"]
+
+KIND_UPLOAD: GrantKind = "upload"
+KIND_SHARE: GrantKind = "share"
+KIND_DROP: GrantKind = "drop"
+
+_TOKEN_PREFIXES: dict[GrantKind, str] = {
+    KIND_UPLOAD: "ukey",
+    KIND_SHARE: "share",
+    KIND_DROP: "drop",
+}
+
+
+def token_prefix(kind: GrantKind) -> str:
+    return _TOKEN_PREFIXES[kind]
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _fmt_dt(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    return datetime.fromisoformat(raw).astimezone(timezone.utc)
+
+
+def hash_secret(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def hash_passcode(passcode: str) -> str:
+    """使用随机盐 + PBKDF2-HMAC-SHA256 哈希低熵提取码。"""
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", passcode.encode("utf-8"), salt, 120_000)
+    return f"pbkdf2$120000${salt.hex()}${dk.hex()}"
+
+
+def verify_passcode(passcode: str, stored: str) -> bool:
+    if not stored:
+        return True
+    parts = stored.split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2":
+        return False
+    try:
+        iters = int(parts[1])
+        salt = bytes.fromhex(parts[2])
+        expected = bytes.fromhex(parts[3])
+    except ValueError:
+        return False
+    got = hashlib.pbkdf2_hmac("sha256", passcode.encode("utf-8"), salt, iters)
+    return hmac.compare_digest(got, expected)
+
+
+@dataclass(frozen=True)
+class Grant:
+    id: str
+    kind: GrantKind
+    secret_hash: str
+    passcode_hash: str
+    directory: str
+    target_file: str
+    note: str
+    max_size_mb: int
+    max_total_mb: int
+    max_files: int
+    max_downloads: int
+    blind: bool
+    download_count: int
+    upload_count: int
+    uploaded_bytes: int
+    created_at: datetime
+    expires_at: datetime
+    last_used_at: datetime | None = None
+    revoked_at: datetime | None = None
+
+    @property
+    def has_passcode(self) -> bool:
+        return bool(self.passcode_hash)
+
+    @property
+    def is_single_file(self) -> bool:
+        return bool(self.target_file)
+
+
+@dataclass(frozen=True)
+class TrackedUpload:
+    upload_id: str
+    object_key: str
+    rel_path: str
+    grant_id: str
+    expected_parts: int
+    part_size: int
+    sha256: str
+    content_type: str
+    created_at: datetime
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class ExpiringObject:
+    object_path: str
+    expires_at: datetime
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class AuditRecord:
+    id: int
+    ts: datetime
+    actor_role: str
+    key_id: str
+    client_ip: str
+    action: str
+    target_path: str
+    detail: str
+    ok: bool
+
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS grants (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    secret_hash TEXT NOT NULL,
+    passcode_hash TEXT NOT NULL DEFAULT '',
+    directory TEXT NOT NULL,
+    target_file TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    max_size_mb INTEGER NOT NULL DEFAULT 0,
+    max_total_mb INTEGER NOT NULL DEFAULT 0,
+    max_files INTEGER NOT NULL DEFAULT 0,
+    max_downloads INTEGER NOT NULL DEFAULT 0,
+    blind INTEGER NOT NULL DEFAULT 0,
+    download_count INTEGER NOT NULL DEFAULT 0,
+    upload_count INTEGER NOT NULL DEFAULT 0,
+    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    last_used_at TEXT,
+    revoked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_grants_kind_expires ON grants(kind, expires_at);
+
+CREATE TABLE IF NOT EXISTS tracked_uploads (
+    upload_id TEXT PRIMARY KEY,
+    object_key TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    expected_parts INTEGER NOT NULL DEFAULT 0,
+    part_size INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    content_type TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracked_uploads_expires ON tracked_uploads(expires_at);
+
+CREATE TABLE IF NOT EXISTS expiring_objects (
+    object_path TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_expiring_objects_expires ON expiring_objects(expires_at);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    actor_role TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    client_ip TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL,
+    target_path TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    ok INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC);
+"""
+
+
+def _row_to_grant(row: sqlite3.Row) -> Grant:
+    created_at = _parse_dt(row["created_at"])
+    expires_at = _parse_dt(row["expires_at"])
+    assert created_at is not None and expires_at is not None
+    return Grant(
+        id=row["id"],
+        kind=row["kind"],
+        secret_hash=row["secret_hash"],
+        passcode_hash=row["passcode_hash"],
+        directory=row["directory"],
+        target_file=row["target_file"],
+        note=row["note"],
+        max_size_mb=row["max_size_mb"],
+        max_total_mb=row["max_total_mb"],
+        max_files=row["max_files"],
+        max_downloads=row["max_downloads"],
+        blind=bool(row["blind"]),
+        download_count=row["download_count"],
+        upload_count=row["upload_count"],
+        uploaded_bytes=row["uploaded_bytes"],
+        created_at=created_at,
+        expires_at=expires_at,
+        last_used_at=_parse_dt(row["last_used_at"]),
+        revoked_at=_parse_dt(row["revoked_at"]),
+    )
+
+
+def _row_to_upload(row: sqlite3.Row) -> TrackedUpload:
+    created_at = _parse_dt(row["created_at"])
+    expires_at = _parse_dt(row["expires_at"])
+    assert created_at is not None and expires_at is not None
+    return TrackedUpload(
+        upload_id=row["upload_id"],
+        object_key=row["object_key"],
+        rel_path=row["rel_path"],
+        grant_id=row["grant_id"],
+        expected_parts=row["expected_parts"],
+        part_size=row["part_size"],
+        sha256=row["sha256"],
+        content_type=row["content_type"],
+        created_at=created_at,
+        expires_at=expires_at,
+    )
+
+
+class Store:
+    """单机极简 SQLite WAL 存储，所有写操作同步落盘、事务原子提交、线程安全。"""
+
+    def __init__(self, db_path: str, *, now_fn: Callable[[], datetime] = utc_now) -> None:
+        self._path = db_path
+        self._now = now_fn
+        self._lock = threading.RLock()
+
+        if db_path != ":memory:":
+            parent = Path(db_path).parent
+            if str(parent) and str(parent) != ".":
+                parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(parent, 0o700)
+                except OSError:
+                    pass
+
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=FULL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.executescript(_SCHEMA_SQL)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', '2')"
+            )
+            self._conn.commit()
+
+        if db_path != ":memory:":
+            try:
+                os.chmod(db_path, 0o600)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def ping(self) -> None:
+        with self._lock:
+            self._conn.execute("SELECT 1").fetchone()
+
+    # ---------- Grants ----------
+
+    def create_grant(
+        self,
+        *,
+        kind: GrantKind,
+        directory: str,
+        ttl: timedelta,
+        note: str = "",
+        target_file: str = "",
+        passcode: str = "",
+        max_size_mb: int = 0,
+        max_total_mb: int = 0,
+        max_files: int = 0,
+        max_downloads: int = 0,
+        blind: bool = False,
+    ) -> tuple[str, Grant]:
+        secret_raw = base64.urlsafe_b64encode(secrets.token_bytes(24)).decode("ascii").rstrip("=")
+        secret_h = hash_secret(secret_raw)
+        pass_h = hash_passcode(passcode) if passcode else ""
+        now = self._now()
+        expires_at = now + ttl
+
+        with self._lock:
+            for _ in range(5):
+                gid = secrets.token_hex(4)
+                try:
+                    with self._conn:
+                        self._conn.execute(
+                            """
+                            INSERT INTO grants (
+                                id, kind, secret_hash, passcode_hash, directory, target_file,
+                                note, max_size_mb, max_total_mb, max_files, max_downloads, blind,
+                                created_at, expires_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                gid,
+                                kind,
+                                secret_h,
+                                pass_h,
+                                directory,
+                                target_file,
+                                note,
+                                max_size_mb,
+                                max_total_mb,
+                                max_files,
+                                max_downloads,
+                                int(blind),
+                                _fmt_dt(now),
+                                _fmt_dt(expires_at),
+                            ),
+                        )
+                    row = self._conn.execute("SELECT * FROM grants WHERE id = ?", (gid,)).fetchone()
+                    assert row is not None
+                    token = f"{token_prefix(kind)}_{gid}_{secret_raw}"
+                    return token, _row_to_grant(row)
+                except sqlite3.IntegrityError:
+                    continue
+        raise RuntimeError("failed to allocate unique grant id")
+
+    def lookup(self, kind: GrantKind, token: str) -> Grant | None:
+        parts = token.split("_", 2)
+        if len(parts) != 3 or parts[0] != token_prefix(kind) or not parts[1] or not parts[2]:
+            return None
+        gid, secret = parts[1], parts[2]
+        want_hash = hash_secret(secret)
+        now = self._now()
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM grants WHERE id = ? AND kind = ? AND revoked_at IS NULL",
+                (gid, kind),
+            ).fetchone()
+            if row is None:
+                return None
+            grant = _row_to_grant(row)
+            if not hmac.compare_digest(want_hash, grant.secret_hash):
+                return None
+            if grant.expires_at <= now:
+                return None
+            return grant
+
+    def get_grant(self, grant_id: str) -> Grant | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM grants WHERE id = ?", (grant_id,)).fetchone()
+            return _row_to_grant(row) if row is not None else None
+
+    def list_grants(self, *, include_expired: bool = False) -> list[Grant]:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            if include_expired:
+                rows = self._conn.execute(
+                    "SELECT * FROM grants WHERE revoked_at IS NULL ORDER BY created_at DESC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM grants WHERE revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC",
+                    (now_s,),
+                ).fetchall()
+            return [_row_to_grant(r) for r in rows]
+
+    def revoke_grant(self, grant_id: str) -> GrantKind | None:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    "SELECT kind FROM grants WHERE id = ? AND revoked_at IS NULL",
+                    (grant_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                self._conn.execute(
+                    "UPDATE grants SET revoked_at = ? WHERE id = ?",
+                    (now_s, grant_id),
+                )
+                return row["kind"]
+
+    def touch_grant(self, grant_id: str) -> None:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE grants SET last_used_at = ? WHERE id = ?",
+                    (now_s, grant_id),
+                )
+
+    def consume_download(self, grant_id: str) -> bool:
+        """原子递增下载计数并校验 max_downloads 上限；返回 False 表示已达上限或已失效。"""
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE grants
+                    SET download_count = download_count + 1, last_used_at = ?
+                    WHERE id = ?
+                      AND revoked_at IS NULL
+                      AND expires_at > ?
+                      AND (max_downloads = 0 OR download_count < max_downloads)
+                    """,
+                    (now_s, grant_id, now_s),
+                )
+                return cur.rowcount == 1
+
+    def check_upload_quota(self, grant_id: str, pending_bytes: int) -> tuple[bool, str]:
+        """校验上传授权的文件数和总流量配额（不扣减，在完成或直传签发前调用）。"""
+        now = self._now()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM grants WHERE id = ? AND revoked_at IS NULL",
+                (grant_id,),
+            ).fetchone()
+            if row is None:
+                return False, "授权不存在或已吊销"
+            g = _row_to_grant(row)
+            if g.expires_at <= now:
+                return False, "授权已过期"
+            if g.max_files > 0 and g.upload_count >= g.max_files:
+                return False, f"已达到该授权的最大上传文件数上限 ({g.max_files})"
+            if g.max_total_mb > 0 and (g.uploaded_bytes + max(0, pending_bytes)) > (g.max_total_mb << 20):
+                return False, f"上传后将超过该授权的总容量上限 ({g.max_total_mb} MiB)"
+            return True, ""
+
+    def record_upload(self, grant_id: str, size_bytes: int) -> None:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    UPDATE grants
+                    SET upload_count = upload_count + 1,
+                        uploaded_bytes = uploaded_bytes + ?,
+                        last_used_at = ?
+                    WHERE id = ?
+                    """,
+                    (max(0, size_bytes), now_s, grant_id),
+                )
+
+    # ---------- Tracked Multipart Uploads ----------
+
+    def track_upload(self, u: TrackedUpload) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO tracked_uploads (
+                        upload_id, object_key, rel_path, grant_id,
+                        expected_parts, part_size, sha256, content_type,
+                        created_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        u.upload_id,
+                        u.object_key,
+                        u.rel_path,
+                        u.grant_id,
+                        u.expected_parts,
+                        u.part_size,
+                        u.sha256,
+                        u.content_type,
+                        _fmt_dt(u.created_at),
+                        _fmt_dt(u.expires_at),
+                    ),
+                )
+
+    def untrack_upload(self, upload_id: str) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute("DELETE FROM tracked_uploads WHERE upload_id = ?", (upload_id,))
+
+    def get_tracked_upload(self, upload_id: str) -> TrackedUpload | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM tracked_uploads WHERE upload_id = ?",
+                (upload_id,),
+            ).fetchone()
+            return _row_to_upload(row) if row is not None else None
+
+    def list_tracked_uploads(self) -> dict[str, TrackedUpload]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM tracked_uploads").fetchall()
+            return {r["upload_id"]: _row_to_upload(r) for r in rows}
+
+    def list_expired_uploads(self) -> list[TrackedUpload]:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tracked_uploads WHERE expires_at <= ?",
+                (now_s,),
+            ).fetchall()
+            return [_row_to_upload(r) for r in rows]
+
+    # ---------- Object TTL / Retention ----------
+
+    def schedule_expiry(self, object_path: str, expires_at: datetime) -> None:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO expiring_objects (object_path, expires_at, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (object_path, _fmt_dt(expires_at), now_s),
+                )
+
+    def clear_expiry(self, object_path: str) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM expiring_objects WHERE object_path = ?",
+                    (object_path,),
+                )
+
+    def list_due_expiring_objects(self, limit: int = 200) -> list[ExpiringObject]:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM expiring_objects WHERE expires_at <= ? LIMIT ?",
+                (now_s, limit),
+            ).fetchall()
+            out: list[ExpiringObject] = []
+            for r in rows:
+                exp = _parse_dt(r["expires_at"])
+                cre = _parse_dt(r["created_at"])
+                assert exp is not None and cre is not None
+                out.append(ExpiringObject(object_path=r["object_path"], expires_at=exp, created_at=cre))
+            return out
+
+    # ---------- Audit Logs ----------
+
+    def record_audit(
+        self,
+        *,
+        actor_role: str,
+        key_id: str,
+        action: str,
+        target_path: str = "",
+        detail: str = "",
+        client_ip: str = "",
+        ok: bool = True,
+    ) -> None:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO audit_logs (ts, actor_role, key_id, client_ip, action, target_path, detail, ok)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (now_s, actor_role, key_id, client_ip, action, target_path, detail[:500], int(ok)),
+                )
+
+    def query_audit_logs(self, *, limit: int = 50, action: str = "") -> list[AuditRecord]:
+        lim = max(1, min(limit, 500))
+        with self._lock:
+            if action:
+                rows = self._conn.execute(
+                    "SELECT * FROM audit_logs WHERE action = ? ORDER BY id DESC LIMIT ?",
+                    (action, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            out: list[AuditRecord] = []
+            for r in rows:
+                ts = _parse_dt(r["ts"])
+                assert ts is not None
+                out.append(
+                    AuditRecord(
+                        id=r["id"],
+                        ts=ts,
+                        actor_role=r["actor_role"],
+                        key_id=r["key_id"],
+                        client_ip=r["client_ip"],
+                        action=r["action"],
+                        target_path=r["target_path"],
+                        detail=r["detail"],
+                        ok=bool(r["ok"]),
+                    )
+                )
+            return out
+
+    # ---------- Maintenance ----------
+
+    def purge_expired_records(self, *, audit_keep_days: int = 90) -> tuple[int, int]:
+        """清理过期已久（>7天）的授权记录和过老的审计日志。"""
+        now = self._now()
+        grant_cutoff = _fmt_dt(now - timedelta(days=7))
+        audit_cutoff = _fmt_dt(now - timedelta(days=audit_keep_days))
+        with self._lock:
+            with self._conn:
+                c1 = self._conn.execute(
+                    "DELETE FROM grants WHERE expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?)",
+                    (grant_cutoff, grant_cutoff),
+                ).rowcount
+                c2 = self._conn.execute(
+                    "DELETE FROM audit_logs WHERE ts <= ?",
+                    (audit_cutoff,),
+                ).rowcount
+                return c1, c2

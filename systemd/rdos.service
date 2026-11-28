@@ -1,0 +1,26 @@
+[Unit]
+Description=rDOS file exchange service (Python + SQLite + TOS MCP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rdos
+Group=rdos
+WorkingDirectory=/var/lib/rdos
+StateDirectory=rdos
+Environment=RDOS_DB_PATH=/var/lib/rdos/rdos.db
+EnvironmentFile=/etc/rdos/rdos.env
+ExecStart=/opt/rdos/.venv/bin/rdos serve
+Restart=on-failure
+RestartSec=3
+
+# 安全加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/rdos
+
+[Install]
+WantedBy=multi-user.target
