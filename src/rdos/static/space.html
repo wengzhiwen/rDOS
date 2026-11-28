@@ -204,7 +204,17 @@ input, textarea, select {
   cursor: pointer; font-weight: 500;
 }
 .crumb.cur { color: var(--text); font-weight: 600; cursor: default; }
+.crumbs button.crumb { background: transparent; border: none; }
+.crumbs button.crumb:hover { background: var(--accent-soft); }
 .crumb-sep { color: var(--muted); font-size: 13px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.spin {
+  display: inline-block; width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid var(--border); border-top-color: var(--accent);
+  animation: rdosSpin 0.8s linear infinite; vertical-align: -2px; margin-right: 8px; flex: none;
+}
+@keyframes rdosSpin { to { transform: rotate(360deg); } }
+.empty-box.loading-box { padding: 38px 20px; }
 
 .filter-row {
   display: flex; align-items: center; gap: 7px; width: 100%; margin-top: 6px;
@@ -419,6 +429,7 @@ input, textarea, select {
 @media (prefers-reduced-motion: reduce) {
   .press, .sheet, #toast, .grid-card { transition: opacity 150ms ease !important; transform: none !important; }
   #toast { left: 16px; right: 16px; }
+  .spin { animation-duration: 2.5s; }
 }
 </style>
 </head>
@@ -477,7 +488,7 @@ input, textarea, select {
       </div>
 
       <div class="nav-row">
-        <nav class="crumbs" id="crumbs"></nav>
+        <nav class="crumbs" id="crumbs" aria-label="当前位置"></nav>
       </div>
 
       <div class="filter-row">
@@ -637,6 +648,10 @@ input, textarea, select {
     rows: [],
     cont: null,
     loading: false,
+    // listState: "" 无列表 | "loading" 导航加载中 | "ready" 已有有效列表 | "error" 加载失败
+    listState: "",
+    // 当前目录是否已被 /api/space/list 接受（或来自已验证列表的点击）；仅深链 query 未确认时为 false
+    pathVerified: false,
     reqSeq: 0,
     ctrl: null,
     sortBy: "mtime", // mtime | name | size
@@ -845,7 +860,17 @@ input, textarea, select {
 
   function enterGate(msg) {
     clearInterval(state.ttlTimer);
+    // 作废在途列表请求，防止退出/过期后迟到的响应把标题或列表改回去
+    state.reqSeq++;
+    if (state.ctrl) { state.ctrl.abort(); state.ctrl = null; }
+    state.loading = false;
     state.session = null;
+    state.path = "";
+    state.cont = null;
+    state.rows = [];
+    state.listState = "";
+    state.pathVerified = false;
+    document.title = "rDOS 快传空间";
     $("spaceView").style.display = "none";
     $("gateView").style.display = "flex";
     if (msg) toast(msg, true);
@@ -857,10 +882,18 @@ input, textarea, select {
     $("spaceView").style.display = "block";
     $("rootBadge").textContent = sess.note || (sess.root ? ("/" + sess.root) : "根空间");
     startTTLCountdown(sess.expires_at);
+    if (!state.session) return; // 同步发现已过期时 enterGate 已切回通用标题，终止本次进入流程
+    // 首个列表响应前先用已认证根兜底标题；query 中的未知路径不写入标题
+    titleFromParts(locParts(sess.root || ""));
 
     var qs = new URLSearchParams(location.search).get("path") || "";
-    var initPath = (qs && qs.indexOf("..") < 0 && qs.charAt(0) !== "/" && qs.indexOf("//") < 0) ? qs.replace(/\/$/, "") : "";
-    navigateTo(initPath, false);
+    if (qs) {
+      // 深链目标未经服务端验证：标记未确认，原样交给 /api/space/list 取 canonical path
+      history.replaceState({ path: qs, verified: false }, "", "/?path=" + encodeURIComponent(qs));
+      applyNav(qs, false);
+    } else {
+      navigateTo("", false);
+    }
   }
 
   function startTTLCountdown(expiresIso) {
@@ -873,7 +906,7 @@ input, textarea, select {
       if (rem <= 0) enterGate("当前空间读写码已到期");
     }
     tick();
-    state.ttlTimer = setInterval(tick, 15000);
+    if (state.session) state.ttlTimer = setInterval(tick, 15000);
   }
 
   $("logoutBtn").addEventListener("click", async function () {
@@ -941,34 +974,96 @@ input, textarea, select {
   });
 
   /* -------------------- 2. 目录浏览、排序、网格切换与多选 -------------------- */
-  function navigateTo(path, push) {
+  // 由授权根 + 相对位置拼出唯一完整路径，再拆成「末级名称 + 父路径」用于标签标题
+  function locParts(root, rel) {
+    var full = root ? (rel ? (root + "/" + rel) : root) : (rel || "");
+    if (!full) return { leaf: "根目录", parent: "" };
+    var i = full.lastIndexOf("/");
+    if (i < 0) return { leaf: full, parent: "" };
+    return { leaf: full.slice(i + 1), parent: "/" + full.slice(0, i) };
+  }
+  function titleFromParts(p) {
+    document.title = p.parent
+      ? (p.leaf + " · " + p.parent + " · rDOS 快传空间")
+      : (p.leaf + " · rDOS 快传空间");
+  }
+  function syncTitleFromLocation() {
+    titleFromParts(locParts((state.session && state.session.root) || "", state.path));
+  }
+  function showListLoading(msg) {
+    state.listState = "loading";
+    var host = $("itemsHost");
+    host.textContent = "";
+    var box = document.createElement("div");
+    box.className = "empty-box loading-box";
+    var spin = document.createElement("span");
+    spin.className = "spin";
+    spin.setAttribute("aria-hidden", "true");
+    box.appendChild(spin);
+    box.appendChild(document.createTextNode(msg || "正在加载目录…"));
+    host.appendChild(box);
+    $("moreBtn").style.display = "none";
+  }
+  function showListMessage(msg, allowRoot) {
+    state.listState = "error";
+    var host = $("itemsHost");
+    host.textContent = "";
+    var box = document.createElement("div");
+    box.className = "empty-box";
+    box.textContent = msg;
+    if (allowRoot) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn press";
+      btn.style.marginTop = "12px";
+      btn.textContent = "回到根目录";
+      btn.onclick = function () { navigateTo("", false); };
+      box.appendChild(document.createElement("br"));
+      box.appendChild(btn);
+    }
+    host.appendChild(box);
+  }
+
+  // 可信目标（点击/前进后退得到、来自已验证列表）立即同步面包屑与标题，保持可见位置与写入目标一致
+  function applyNav(path, trusted) {
     if (state.ctrl) { state.ctrl.abort(); state.ctrl = null; }
     state.path = path;
     state.cont = null;
     state.rows = [];
+    state.pathVerified = !!trusted;
     exitSelection();
     $("searchInput").value = "";
-    var url = "/" + (path ? ("?path=" + encodeURIComponent(path)) : "");
-    if (push) history.pushState({ path: path }, "", url);
-    else history.replaceState({ path: path }, "", url);
+    if (trusted) {
+      renderCrumbs();
+      syncTitleFromLocation();
+    }
+    showListLoading(trusted ? "正在加载目录…" : "正在定位目录…");
     loadList(false);
+  }
+
+  function navigateTo(path, push) {
+    var url = "/" + (path ? ("?path=" + encodeURIComponent(path)) : "");
+    if (push) history.pushState({ path: path, verified: true }, "", url);
+    else history.replaceState({ path: path, verified: true }, "", url);
+    applyNav(path, true);
   }
 
   window.addEventListener("popstate", function (ev) {
     if (!state.session) return;
     var p = (ev.state && typeof ev.state.path === "string") ? ev.state.path : "";
-    state.path = p; state.cont = null; state.rows = [];
-    exitSelection();
-    loadList(false);
+    applyNav(p, !!(ev.state && ev.state.verified === true));
   });
 
   async function loadList(append) {
-    if (append && state.loading) return;
+    if (!state.session) return false;
+    if (append && state.loading) return false;
     if (state.ctrl) state.ctrl.abort();
     var ctrl = new AbortController();
     state.ctrl = ctrl;
     var seq = ++state.reqSeq;
     state.loading = true;
+    // 尚无有效列表（导航加载中/失败）时本请求负责占位显示；已有列表的普通刷新保留旧列表
+    var replaceView = state.listState !== "ready";
     $("moreBtn").disabled = true;
 
     var url = "/api/space/list?path=" + encodeURIComponent(state.path) +
@@ -976,35 +1071,59 @@ input, textarea, select {
     try {
       var r = await fetch(url, { signal: ctrl.signal });
       var j = await r.json();
-      if (seq !== state.reqSeq) return;
+      if (seq !== state.reqSeq || !state.session) return false;
       state.loading = false;
       $("moreBtn").disabled = false;
-      if (r.status === 401) { enterGate("读写码已失效，请重新输入"); return; }
+      if (r.status === 401) { enterGate("读写码已失效，请重新输入"); return false; }
       if (!r.ok) {
-        if (r.status === 400 && state.path) { navigateTo("", false); return; }
-        toast(j.error || "加载目录失败", true);
-        return;
+        if (r.status === 400 && state.path) { navigateTo("", false); return false; }
+        if (replaceView) showListMessage(j.error || "加载目录失败，请点击右上角刷新重试", !state.pathVerified);
+        else toast(j.error || "加载目录失败", true);
+        return false;
       }
       state.rows = append ? state.rows.concat(j.entries || []) : (j.entries || []);
       state.cont = j.next_token || null;
+      if (!append) {
+        state.pathVerified = true;
+        var canon = j.path || "";
+        state.path = canon;
+        history.replaceState({ path: canon, verified: true }, "", "/" + (canon ? ("?path=" + encodeURIComponent(canon)) : ""));
+        syncTitleFromLocation();
+      }
+      state.listState = "ready";
       renderCrumbs();
       renderItems();
+      return true;
     } catch (err) {
-      if (err && err.name === "AbortError") return;
-      if (seq !== state.reqSeq) return;
+      if (err && err.name === "AbortError") return false;
+      if (seq !== state.reqSeq) return false;
       state.loading = false;
       $("moreBtn").disabled = false;
-      toast("网络连接异常，请点刷新重试", true);
+      if (replaceView) showListMessage("网络连接异常，请点击右上角刷新重试", !state.pathVerified);
+      else toast("网络连接异常，请点刷新重试", true);
+      return false;
     }
   }
 
   function renderCrumbs() {
     var c = $("crumbs");
     c.textContent = "";
-    var rootEl = document.createElement("span");
-    rootEl.className = "crumb" + (state.path ? "" : " cur");
-    rootEl.textContent = "全部文件";
-    if (state.path) rootEl.onclick = function () { navigateTo("", true); };
+    var root = (state.session && state.session.root) || "";
+    var rootLabel = root ? root.slice(root.lastIndexOf("/") + 1) : "根目录";
+    var rootFull = root ? "/" + root : "根目录";
+    var rootEl;
+    if (state.path) {
+      rootEl = document.createElement("button");
+      rootEl.type = "button";
+      rootEl.className = "crumb";
+      rootEl.onclick = function () { navigateTo("", true); };
+    } else {
+      rootEl = document.createElement("span");
+      rootEl.className = "crumb cur";
+      rootEl.setAttribute("aria-current", "page");
+    }
+    rootEl.textContent = rootLabel;
+    rootEl.title = rootFull;
     c.appendChild(rootEl);
 
     if (state.path) {
@@ -1012,15 +1131,23 @@ input, textarea, select {
       segs.forEach(function (seg, i) {
         var sep = document.createElement("span");
         sep.className = "crumb-sep"; sep.textContent = "/";
+        sep.setAttribute("aria-hidden", "true");
         c.appendChild(sep);
         var isLast = i === segs.length - 1;
-        var el = document.createElement("span");
-        el.className = "crumb" + (isLast ? " cur" : "");
-        el.textContent = seg;
-        if (!isLast) {
-          var target = segs.slice(0, i + 1).join("/");
-          el.onclick = function () { navigateTo(target, true); };
+        var el;
+        if (isLast) {
+          el = document.createElement("span");
+          el.className = "crumb cur";
+          el.setAttribute("aria-current", "page");
+        } else {
+          el = document.createElement("button");
+          el.type = "button";
+          el.className = "crumb";
+          (function (target) {
+            el.onclick = function () { navigateTo(target, true); };
+          })(segs.slice(0, i + 1).join("/"));
         }
+        el.textContent = seg;
         c.appendChild(el);
       });
     }
@@ -1054,6 +1181,8 @@ input, textarea, select {
   }
 
   function renderItems() {
+    // 列表未就绪（导航加载中/加载失败）时不重画，避免搜索、排序或视图切换抹掉加载与错误提示
+    if (state.listState !== "ready") return;
     var host = $("itemsHost");
     host.textContent = "";
     $("contentWrap").classList.toggle("selecting", state.selecting);
@@ -1176,7 +1305,9 @@ input, textarea, select {
     }
   }
 
-  $("refreshBtn").addEventListener("click", function () { loadList(false); toast("已刷新"); });
+  $("refreshBtn").addEventListener("click", function () {
+    loadList(false).then(function (ok) { if (ok) toast("已刷新"); });
+  });
   $("searchInput").addEventListener("input", renderItems);
   $("moreBtn").addEventListener("click", function () { if (state.cont && !state.loading) loadList(true); });
 
@@ -1531,6 +1662,7 @@ input, textarea, select {
 
   /* -------------------- 4. 新建目录 & 快贴文字 -------------------- */
   $("btnMkdir").addEventListener("click", function () {
+    if (!state.pathVerified) { toast("正在定位目录，请稍候", true); return; }
     promptInput("新建文件夹", "", "输入文件夹名称", async function (name) {
       var rel = joinRel(state.path, name.trim().replace(/^\/+|\/+$/g, ""));
       await apiJSON("/api/space/mkdir", {
@@ -1565,6 +1697,7 @@ input, textarea, select {
   });
 
   $("saveTxtBtn").addEventListener("click", async function () {
+    if (!state.pathVerified) { toast("正在定位目录，请稍候", true); return; }
     var fn = $("txtFilename").value.trim() || "note.txt";
     if (fn.indexOf(".") < 0) fn += ".txt";
     var content = $("txtContent").value;
@@ -1651,6 +1784,10 @@ input, textarea, select {
   function enqueueFiles(fileList) {
     var arr = Array.from(fileList || []);
     if (!arr.length) return;
+    if (!state.pathVerified) {
+      toast("正在定位目录，请稍候再上传", true);
+      return;
+    }
     arr.forEach(function (file) {
       var relSub = (file.webkitRelativePath || "").replace(/^\/+/, "");
       var targetDir = state.path;
