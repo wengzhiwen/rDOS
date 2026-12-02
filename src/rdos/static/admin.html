@@ -2283,19 +2283,14 @@ button.badge { border: none; cursor: pointer; }
         }
       }
       async function run() {
-        try {
-          var payload = Object.assign({ files: files, dirs: dirs, allow_root: allowRoot }, extra);
-          var res = await api("/api/admin/expiries", { method: "POST", body: payload });
-          closeSheet("expiryScrim");
-          toast(res.cleared ? "已设为永久保留" : ("已设置 " + res.affected + " 个文件的有效期"));
-          exitSelection();
-          if (state.tab === "files") loadFiles(false);
-          if (state.tab === "expiry") loadExpiries();
-          loadOverview();
-        } catch (err) {
-          toast(err.message, true);
-          throw err;
-        }
+        var payload = Object.assign({ files: files, dirs: dirs, allow_root: allowRoot }, extra);
+        var res = await api("/api/admin/expiries", { method: "POST", body: payload });
+        closeSheet("expiryScrim");
+        toast(res.cleared ? "已设为永久保留" : ("已设置 " + res.affected + " 个文件的有效期"));
+        exitSelection();
+        if (state.tab === "files") loadFiles(false);
+        if (state.tab === "expiry") loadExpiries();
+        loadOverview();
       }
       if (dirs.some(function (d) { return d === ""; })) {
         // 作用于整个存储桶（根目录）：必须显式二次确认
@@ -2305,7 +2300,7 @@ button.badge { border: none; cursor: pointer; }
           "我已确认，继续", !extra.clear, run);
         return;
       }
-      try { await run(); } catch (_) {}
+      try { await run(); } catch (err) { toast(err.message, true); }
     }
 
     openSheet("expiryScrim");

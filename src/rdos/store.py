@@ -938,16 +938,6 @@ class Store:
                         changed += 1
         return changed
 
-    def count_grants_under(self, path: str, *, is_dir: bool) -> int:
-        n = 0
-        for g in self.list_grants():
-            if is_dir:
-                if g.directory == path or g.directory.startswith(path + "/"):
-                    n += 1
-            elif g.target_file == path:
-                n += 1
-        return n
-
     # ---------- Admin web sessions ----------
 
     def create_admin_session(self, nonce: str, expires_at: datetime) -> None:
