@@ -83,6 +83,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now rdos
 
 **HTTPS**：建议前置 Caddy 或 Nginx 反代到 `127.0.0.1:8080`，并在 `.env` 设置 `RDOS_PUBLIC_URL=https://你的域名` 与 `RDOS_TRUST_PROXY=true`。
 
+> 开启 `RDOS_TRUST_PROXY=true` 时，后端端口务必只监听回环/内网，并由反代覆盖客户端传入的 `X-Forwarded-For`，否则单 IP 限流（含管理端登录限流）可被伪造来源绕过；管理端另设全局登录限流兜底。管理端 `/admin` 的会话在服务端登记，点击「退出」即时失效；紧急情况下可轮换 `RDOS_API_KEY` 使全部会话作废。移动目录会同步改写指向该目录的授权路径。
+
 ## 三、接入 MCP
 
 ### Claude Code / 通用 Streamable HTTP 客户端

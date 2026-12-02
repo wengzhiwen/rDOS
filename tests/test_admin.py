@@ -392,3 +392,115 @@ async def test_admin_upload_key_and_share_link_full_management(tmp_path: Path) -
                 assert {"create_share_link", "update_grant", "revoke_grant", "delete_grant"} <= actions
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_review_fixes_regressions(tmp_path: Path) -> None:
+    app, cfg, store, fake, now = _build_admin_test_env(tmp_path)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test", follow_redirects=False) as client:
+                # 会话服务端吊销：登出后旧 Cookie 立即失效（即便 Cookie 本身未过期）
+                r = await client.post("/api/admin/auth", json={"api_key": cfg.api_key})
+                assert r.status_code == 200
+                saved_cookie = client.cookies.get("rdos_admin_sess", path="/api/admin")
+                assert saved_cookie
+                assert (await client.get("/api/admin/overview")).status_code == 200
+                assert (await client.post("/api/admin/logout", json={})).status_code == 200
+                replay = httpx.AsyncClient(transport=transport, base_url="http://test")
+                replay.cookies.set("rdos_admin_sess", saved_cookie, path="/api/admin")
+                assert (await replay.get("/api/admin/overview")).status_code == 401
+                await replay.aclose()
+
+                # 同源 Origin 正向放行；无关 Authorization 头在有会话时回落 Cookie
+                assert (await client.post("/api/admin/auth", json={"api_key": cfg.api_key})).status_code == 200
+                ok = await client.post(
+                    "/api/admin/mkdir", json={"path": "origin_ok"}, headers={"Origin": "https://files.example.com"}
+                )
+                assert ok.status_code == 200
+                assert (await client.get("/api/admin/overview", headers={"Authorization": "Basic Zm9vOmJhcg=="})).status_code == 200
+
+                # 幽灵有效期：目标不存在时新建不继承；已过期记录不会回写到编辑后的文件
+                store.schedule_expiry("ghost/new.md", now[0] - timedelta(hours=1))
+                r1 = await client.post(
+                    "/api/admin/text", json={"directory": "ghost", "filename": "new.md", "content": "v1"}
+                )
+                assert r1.status_code == 200 and r1.json()["expires_at"] is None
+                assert store.get_expiry("ghost/new.md") is None
+
+                await client.post(
+                    "/api/admin/text",
+                    json={"directory": "ghost", "filename": "e.md", "content": "a", "ttl_minutes": 30},
+                )
+                now[0] = now[0] + timedelta(minutes=45)  # 已到期但 janitor 尚未运行
+                r2 = await client.post(
+                    "/api/admin/text", json={"directory": "ghost", "filename": "e.md", "content": "b"}
+                )
+                assert r2.json()["expires_at"] is None
+                assert (await client.post("/api/admin/janitor", json={})).json()["stats"]["expired_files_deleted"] == 0
+                assert fake.exists("ghost/e.md")
+
+                # 上传计划有效期上限
+                too_far = (now[0] + timedelta(days=4000)).isoformat()
+                r3 = await client.post(
+                    "/api/admin/upload/plan",
+                    json={"directory": "x", "filename": "f.bin", "size_bytes": 1, "expires_at": too_far},
+                )
+                assert r3.status_code == 400
+
+                # 分片覆盖上传清除旧有效期
+                fake.seed("big/old.bin", b"old")
+                store.schedule_expiry("big/old.bin", now[0] + timedelta(hours=1))
+                r4 = await client.post(
+                    "/api/admin/upload/plan",
+                    json={
+                        "directory": "big", "filename": "old.bin", "size_bytes": 8 << 20,
+                        "part_size_mb": 5, "allow_overwrite": True,
+                    },
+                )
+                assert r4.status_code == 200 and r4.json()["mode"] == "multipart"
+                assert store.get_expiry("big/old.bin") is None
+
+                # 目录迁移：保留嵌套空目录；同步改写授权路径；失败不丢源
+                fake.seed("src/a.txt", b"A")
+                fake.seed("src/deep/b.txt", b"B")
+                fake.seed("src/empty/", b"", content_type="application/x-directory")
+                fake.seed("src/deep/inner_empty/", b"", content_type="application/x-directory")
+                fake.seed("src/solo.txt", b"S")
+                _, dir_grant = store.create_grant(kind="upload", directory="src/deep", ttl=timedelta(hours=1))
+                _, file_grant = store.create_grant(
+                    kind="share", directory="src", target_file="src/solo.txt", ttl=timedelta(hours=1)
+                )
+                r5 = await client.post(
+                    "/api/admin/move", json={"src": "src", "dst": "moved/dst", "is_dir": True}
+                )
+                assert r5.status_code == 200
+                assert fake.exists("moved/dst/empty/") and fake.exists("moved/dst/deep/inner_empty/")
+                assert not any(k.startswith("src/") for k in fake.objects)
+                assert store.get_grant(dir_grant.id).directory == "moved/dst/deep"
+                g2 = store.get_grant(file_grant.id)
+                assert g2.directory == "moved/dst" and g2.target_file == "moved/dst/solo.txt"
+
+                # 单文件移动同步改写单文件分享
+                r6 = await client.post(
+                    "/api/admin/move", json={"src": "moved/dst/solo.txt", "dst": "other/solo2.txt"}
+                )
+                assert r6.status_code == 200
+                g3 = store.get_grant(file_grant.id)
+                assert g3.target_file == "other/solo2.txt" and g3.directory == "other"
+
+                # 根目录批量有效期仍需 allow_root（服务端防线）
+                r7 = await client.post("/api/admin/expiries", json={"dirs": [""], "ttl_minutes": 60})
+                assert r7.status_code == 400
+
+                # SPACE 短码延期被占用冲突 -> 409
+                _, sp_old = store.create_space_key(directory="s1", ttl=timedelta(minutes=10), custom_key="dupcode9")
+                now[0] = now[0] + timedelta(minutes=20)
+                store.create_space_key(directory="s2", ttl=timedelta(hours=1), custom_key="dupcode9")
+                r8 = await client.patch(
+                    f"/api/admin/grants/{sp_old.id}", json={"expires_at": (now[0] + timedelta(hours=2)).isoformat()}
+                )
+                assert r8.status_code == 409
+    finally:
+        store.close()

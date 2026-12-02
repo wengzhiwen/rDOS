@@ -2282,18 +2282,30 @@ button.badge { border: none; cursor: pointer; }
           if (!pVal) allowRoot = true;
         }
       }
-      try {
-        var payload = Object.assign({ files: files, dirs: dirs, allow_root: allowRoot }, extra);
-        var res = await api("/api/admin/expiries", { method: "POST", body: payload });
-        closeSheet("expiryScrim");
-        toast(res.cleared ? "已设为永久保留" : ("已设置 " + res.affected + " 个文件的有效期"));
-        exitSelection();
-        if (state.tab === "files") loadFiles(false);
-        if (state.tab === "expiry") loadExpiries();
-        loadOverview();
-      } catch (err) {
-        toast(err.message, true);
+      async function run() {
+        try {
+          var payload = Object.assign({ files: files, dirs: dirs, allow_root: allowRoot }, extra);
+          var res = await api("/api/admin/expiries", { method: "POST", body: payload });
+          closeSheet("expiryScrim");
+          toast(res.cleared ? "已设为永久保留" : ("已设置 " + res.affected + " 个文件的有效期"));
+          exitSelection();
+          if (state.tab === "files") loadFiles(false);
+          if (state.tab === "expiry") loadExpiries();
+          loadOverview();
+        } catch (err) {
+          toast(err.message, true);
+          throw err;
+        }
       }
+      if (dirs.some(function (d) { return d === ""; })) {
+        // 作用于整个存储桶（根目录）：必须显式二次确认
+        confirmDialog("⚠ 将作用于整个存储桶", extra.clear
+          ? "此操作会清除整个存储桶（根目录下全部文件）的有效期计划，改为永久保留。"
+          : "此操作会为整个存储桶（根目录下全部文件，最多 5000 个）设置自动过期删除，到期后文件将被后台自动清理。请确认影响范围。",
+          "我已确认，继续", !extra.clear, run);
+        return;
+      }
+      try { await run(); } catch (_) {}
     }
 
     openSheet("expiryScrim");
@@ -2569,13 +2581,13 @@ button.badge { border: none; cursor: pointer; }
         var delBtn = document.createElement("button");
         delBtn.type = "button"; delBtn.className = "btn sm ghost press";
         delBtn.textContent = "删除记录";
-        delBtn.onclick = async function () {
-          try {
+        delBtn.onclick = function () {
+          confirmDialog("删除该历史授权记录？", "仅删除后台记录（ID " + g.id + "），该凭据本已失效，删除后不可恢复。", "确认删除", true, async function () {
             await api("/api/admin/grants/" + encodeURIComponent(g.id), { method: "DELETE" });
             toast("已删除历史授权记录");
             refreshCurrentGrants();
             loadOverview();
-          } catch (err) { toast(err.message, true); }
+          });
         };
         acts.appendChild(delBtn);
       }
@@ -3048,7 +3060,14 @@ button.badge { border: none; cursor: pointer; }
       if (blindChk) payload.blind = blindChk.checked;
       if (passModeSel) {
         if (passModeSel.value === "clear") payload.passcode = "";
-        else if (passModeSel.value === "set") payload.passcode = newPassInp.value.trim();
+        else if (passModeSel.value === "set") {
+          var np = newPassInp.value.trim();
+          if (np.length < 4 || np.length > 64) {
+            toast("请输入 4~64 位新提取码，或改用「取消提取码保护」", true);
+            return;
+          }
+          payload.passcode = np;
+        }
       }
 
       saveBtn.disabled = true;
