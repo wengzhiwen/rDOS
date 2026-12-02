@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import hmac
 import math
 import secrets
@@ -29,6 +30,7 @@ from .paths import (
     preview_kind,
 )
 from .service import (
+    MAX_OBJECT_EXPIRY_DAYS,
     ConflictError,
     NotFoundError,
     PermissionDeniedError,
@@ -191,6 +193,15 @@ def build_admin_routes(svc: Service) -> list[Route]:
     public_host = (urlparse(svc.cfg.public_url).netloc or "").lower()
     # 管理端登录接口独立防爆破限流：单 IP 每分钟最多 10 次登录请求
     login_limiter = SlidingWindowRateLimiter(max_per_minute=10)
+    # 全局兜底：防止反代信任 X-Forwarded-For 时被伪造来源绕过单 IP 限流
+    global_login_limiter = SlidingWindowRateLimiter(max_per_minute=60)
+
+    def _safe_audit(**kw: Any) -> None:
+        """审计写库失败只告警，不影响主流程响应。"""
+        try:
+            svc.store.record_audit(**kw)
+        except Exception:
+            logging.getLogger("rdos").warning("admin audit write failed: %s", kw.get("action"))
 
     def _client_ip(request: Request) -> str:
         host = request.client.host if request.client else ""
@@ -220,6 +231,9 @@ def build_admin_routes(svc: Service) -> list[Route]:
             return None
         expected = _admin_cookie_sig(svc.cfg.api_key, api_key_hash, exp_ts, nonce)
         if not hmac.compare_digest(sig, expected):
+            return None
+        # 服务端会话登记：登出/吊销后立即失效
+        if not svc.store.admin_session_valid(nonce):
             return None
         return exp_ts
 
@@ -253,11 +267,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
             bearer = extract_bearer(raw_auth)
             if bearer and hmac.compare_digest(hash_secret(bearer), api_key_hash):
                 return AuthInfo(role=ROLE_POWER, scope="", key_id="power", client_ip=ip), None, None
-            return (
-                None,
-                None,
-                _json_response({"error": "未授权：管理端仅允许使用主 API Key 访问"}, 401),
-            )
+            # 网关/SSO 可能注入无关的 Authorization 头：无有效管理会话时才拒绝，否则回落 Cookie
 
         cookie_val = request.cookies.get(ADMIN_COOKIE_NAME, "").strip()
         exp_ts = _verify_cookie(cookie_val)
@@ -269,7 +279,13 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return (
             None,
             None,
-            _json_response({"error": "未登录或管理会话已过期，请使用 API Key 登录"}, 401),
+            _json_response(
+                {
+                    "error": "未登录或管理会话已过期，请使用主 API Key 登录"
+                    + ("（检测到非主 Key 的 Authorization 头，请检查代理配置）" if raw_auth else "")
+                },
+                401,
+            ),
         )
 
     def _session_payload(*, authenticated: bool, exp_ts: int | None = None) -> dict[str, Any]:
@@ -298,14 +314,17 @@ def build_admin_routes(svc: Service) -> list[Route]:
 
     async def admin_auth(request: Request) -> Response:
         ip = _client_ip(request) or "unknown"
+        # 先做 CSRF 校验，避免跨站垃圾请求消耗合法管理员的限流配额
+        if not _is_csrf_safe(request):
+            return _json_response({"error": "跨站请求已被拦截 (CSRF)"}, 403)
+
         allowed, retry_after = login_limiter.allow(ip)
+        if allowed:
+            allowed, retry_after = global_login_limiter.allow("*")
         if not allowed:
             r429 = _json_response({"error": f"登录尝试过于频繁，请 {retry_after} 秒后再试"}, 429)
             r429.headers["Retry-After"] = str(retry_after)
             return r429
-
-        if not _is_csrf_safe(request):
-            return _json_response({"error": "跨站请求已被拦截 (CSRF)"}, 403)
 
         try:
             body = (await request.json()) or {}
@@ -320,7 +339,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
 
         if not hmac.compare_digest(hash_secret(candidate), api_key_hash):
             await anyio.to_thread.run_sync(
-                lambda: svc.store.record_audit(
+                lambda: _safe_audit(
                     actor_role="anon",
                     key_id="admin_login",
                     client_ip=ip,
@@ -344,9 +363,12 @@ def build_admin_routes(svc: Service) -> list[Route]:
         exp_ts = _now_unix() + ttl_sec
         nonce = secrets.token_hex(12)
         sig = _admin_cookie_sig(svc.cfg.api_key, api_key_hash, exp_ts, nonce)
+        await anyio.to_thread.run_sync(
+            svc.store.create_admin_session, nonce, datetime.fromtimestamp(exp_ts, tz=timezone.utc)
+        )
 
         await anyio.to_thread.run_sync(
-            lambda: svc.store.record_audit(
+            lambda: _safe_audit(
                 actor_role=ROLE_POWER,
                 key_id="admin_web",
                 client_ip=ip,
@@ -374,8 +396,9 @@ def build_admin_routes(svc: Service) -> list[Route]:
         ip = _client_ip(request)
         cookie_val = request.cookies.get(ADMIN_COOKIE_NAME, "").strip()
         if _verify_cookie(cookie_val) is not None:
+            await anyio.to_thread.run_sync(svc.store.revoke_admin_session, cookie_val.split(".")[1])
             await anyio.to_thread.run_sync(
-                lambda: svc.store.record_audit(
+                lambda: _safe_audit(
                     actor_role=ROLE_POWER,
                     key_id="admin_web",
                     client_ip=ip,
@@ -612,6 +635,8 @@ def build_admin_routes(svc: Service) -> list[Route]:
                 target_exp = now + timedelta(minutes=ttl_minutes)
             if target_exp is not None and target_exp <= now:
                 raise ValidationError("文件有效期必须晚于当前时间")
+            if target_exp is not None and target_exp > now + timedelta(days=MAX_OBJECT_EXPIRY_DAYS):
+                raise ValidationError(f"文件有效期最长不超过 {MAX_OBJECT_EXPIRY_DAYS} 天")
 
             plan = svc.plan_upload(auth, args)
             if target_exp is not None:
@@ -733,7 +758,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
             return _json_response({"error": str(exc)}, 500)
 
         await anyio.to_thread.run_sync(
-            lambda: svc.store.record_audit(
+            lambda: _safe_audit(
                 actor_role=ROLE_POWER,
                 key_id=auth.key_id or "admin_web",
                 client_ip=auth.client_ip,
@@ -847,14 +872,22 @@ def build_admin_routes(svc: Service) -> list[Route]:
         def _write() -> dict[str, Any]:
             now = svc.now()
             prior_exp = None
-            if preserve_expiry and custom_exp is None and ttl_minutes <= 0 and retain_days <= 0:
-                try:
-                    cand_abs = svc.abs_file_path(
-                        auth, f"{directory.strip('/')}/{filename}" if directory.strip("/") else filename
-                    )
-                    prior_exp = svc.store.get_expiry(cand_abs)
-                except ServiceError:
-                    prior_exp = None
+            try:
+                cand_abs = svc.abs_file_path(
+                    auth, f"{directory.strip('/')}/{filename}" if directory.strip("/") else filename
+                )
+            except ServiceError:
+                cand_abs = ""
+            if cand_abs:
+                existed = svc.os.exists(cand_abs)
+                if not existed:
+                    # 目标原本不存在：清除可能残留的幽灵有效期，避免新文件被误继承后删除
+                    svc.store.clear_expiry(cand_abs)
+                elif preserve_expiry and custom_exp is None and ttl_minutes <= 0 and retain_days <= 0:
+                    cur = svc.store.get_expiry(cand_abs)
+                    # 仅当原文件存在且有效期尚未到期时才保留
+                    if cur is not None and cur.expires_at > now:
+                        prior_exp = cur
 
             target_exp: datetime | None = custom_exp
             if target_exp is None and ttl_minutes > 0:
@@ -1062,7 +1095,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
 
         def _run() -> dict[str, int]:
             stats = svc.run_janitor_once()
-            svc.store.record_audit(
+            _safe_audit(
                 actor_role=ROLE_POWER,
                 key_id=auth.key_id or "admin_web",
                 client_ip=auth.client_ip,

@@ -668,6 +668,8 @@ class Service:
         )
         if args.retain_days > 0:
             self.store.schedule_expiry(abs_p, self.now() + timedelta(days=args.retain_days))
+        elif conflict_policy == "overwrite":
+            self.store.clear_expiry(abs_p)
 
         batch_hint = (
             ""
@@ -1069,7 +1071,8 @@ class Service:
         self.os.copy(src_abs, dst_abs)
         self.os.delete(src_abs)
         self.store.move_expiry(src_abs, dst_abs)
-        self._audit(auth, "move_file", dst_abs, f"src={src_abs}")
+        rebased = self.store.rebase_grants(src_abs, dst_abs, is_dir=False)
+        self._audit(auth, "move_file", dst_abs, f"src={src_abs} grants_rebased={rebased}")
 
     def move_directory(
         self,
@@ -1103,35 +1106,59 @@ class Service:
             if dst_entries or self.os.exists(dst_abs + "/"):
                 raise ConflictError(f"目标目录已存在: {dst_dir}")
 
+        # 逐层非递归遍历：同时收集文件与子目录（含仅有 0 字节占位对象的空目录）
         files: list[str] = []
-        cont = ""
-        while True:
-            page, cont = self.os.list(src_abs, recursive=True, max_keys=1000, cont_token=cont)
-            for e in page:
-                if not e.is_dir:
-                    files.append(e.path)
-            if len(files) > 2000:
-                raise QuotaExceededError("目录内文件超过 2000 个，请分批迁移")
-            if not cont:
-                break
+        subdirs: list[str] = []
+        stack = [src_abs]
+        while stack:
+            cur = stack.pop()
+            cont = ""
+            while True:
+                page, cont = self.os.list(cur, recursive=False, max_keys=1000, cont_token=cont)
+                for e in page:
+                    if e.is_dir:
+                        subdirs.append(e.path)
+                        stack.append(e.path)
+                    else:
+                        files.append(e.path)
+                if len(files) + len(subdirs) > 2000:
+                    raise QuotaExceededError("目录内对象超过 2000 个，请分批迁移")
+                if not cont:
+                    break
 
         has_placeholder = self.os.exists(src_abs + "/")
-        if not files and not has_placeholder:
+        if not files and not subdirs and not has_placeholder:
             raise NotFoundError(f"源目录不存在: {src_dir}")
 
         prefix_len = len(src_abs)
-        for old_p in files:
-            new_p = dst_abs + old_p[prefix_len:]
-            self.os.copy(old_p, new_p)
+        copied: list[tuple[str, str]] = []
+        try:
+            for old_p in files:
+                new_p = dst_abs + old_p[prefix_len:]
+                self.os.copy(old_p, new_p)
+                copied.append((old_p, new_p))
+            # 重建所有（含嵌套）空目录占位
+            for d in subdirs:
+                if self.os.exists(d + "/"):
+                    self.os.put_bytes(dst_abs + d[prefix_len:] + "/", b"", content_type="application/x-directory")
+            if has_placeholder or not files:
+                self.os.put_bytes(dst_abs + "/", b"", content_type="application/x-directory")
+        except Exception as exc:
+            raise ConflictError(
+                f"目录迁移中断：已复制 {len(copied)}/{len(files)} 个文件到目标，源目录保持原样未删除，可修正后重试（允许覆盖）: {exc}"
+            ) from exc
+
+        # 全部复制成功后才迁移有效期与授权路径，再删除源前缀
+        for old_p, new_p in copied:
             self.store.move_expiry(old_p, new_p)
-
-        if has_placeholder or not files:
-            self.os.put_bytes(dst_abs + "/", b"", content_type="application/x-directory")
-
-        self.os.delete_prefix(src_abs, max_items=len(files) + 100)
+        rebased = self.store.rebase_grants(src_abs, dst_abs, is_dir=True)
+        total = len(files) + len(subdirs) + 1
+        self.os.delete_prefix(src_abs, max_items=total + 100)
         self.store.clear_expiry_prefix(src_abs)
         moved = len(files) if files else 1
-        self._audit(auth, "move_directory", dst_abs, f"src={src_abs} moved={moved}")
+        self._audit(
+            auth, "move_directory", dst_abs, f"src={src_abs} moved={moved} grants_rebased={rebased}"
+        )
         return moved
 
     # ---------- 文件与目录有效期治理（PowerUser 专属） ----------

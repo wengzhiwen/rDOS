@@ -229,6 +229,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(ts DESC);
+
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    nonce TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
 """
 
 
@@ -900,6 +906,75 @@ class Store:
                         "INSERT INTO expiring_objects (object_path, expires_at, created_at) VALUES (?, ?, ?)",
                         (dst_path, row["expires_at"], row["created_at"]),
                     )
+
+    # ---------- Grant path migration (move/rename) ----------
+
+    def rebase_grants(self, src: str, dst: str, *, is_dir: bool) -> int:
+        """目录/文件移动后同步改写未吊销授权绑定的路径；返回受影响授权数。"""
+        if not src or src == dst:
+            return 0
+        changed = 0
+        with self._lock:
+            with self._conn:
+                rows = self._conn.execute(
+                    "SELECT id, directory, target_file FROM grants WHERE revoked_at IS NULL"
+                ).fetchall()
+                for r in rows:
+                    d, t = r["directory"], r["target_file"]
+                    nd, nt = d, t
+                    if is_dir:
+                        if d == src or d.startswith(src + "/"):
+                            nd = dst + d[len(src):]
+                        if t and t.startswith(src + "/"):
+                            nt = dst + t[len(src):]
+                    elif t == src:
+                        nt = dst
+                        nd = dst.rsplit("/", 1)[0] if "/" in dst else ""
+                    if (nd, nt) != (d, t):
+                        self._conn.execute(
+                            "UPDATE grants SET directory = ?, target_file = ? WHERE id = ?",
+                            (nd, nt, r["id"]),
+                        )
+                        changed += 1
+        return changed
+
+    def count_grants_under(self, path: str, *, is_dir: bool) -> int:
+        n = 0
+        for g in self.list_grants():
+            if is_dir:
+                if g.directory == path or g.directory.startswith(path + "/"):
+                    n += 1
+            elif g.target_file == path:
+                n += 1
+        return n
+
+    # ---------- Admin web sessions ----------
+
+    def create_admin_session(self, nonce: str, expires_at: datetime) -> None:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM admin_sessions WHERE expires_at <= ?", (now_s,)
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO admin_sessions (nonce, created_at, expires_at) VALUES (?, ?, ?)",
+                    (nonce, now_s, _fmt_dt(expires_at)),
+                )
+
+    def admin_session_valid(self, nonce: str) -> bool:
+        now_s = _fmt_dt(self._now())
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM admin_sessions WHERE nonce = ? AND expires_at > ?",
+                (nonce, now_s),
+            ).fetchone()
+            return row is not None
+
+    def revoke_admin_session(self, nonce: str) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute("DELETE FROM admin_sessions WHERE nonce = ?", (nonce,))
 
     # ---------- Audit Logs ----------
 
