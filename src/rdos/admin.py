@@ -259,18 +259,24 @@ def build_admin_routes(svc: Service) -> list[Route]:
                 return False
         return True
 
-    def _authenticate_admin(request: Request) -> tuple[AuthInfo | None, int | None, Response | None]:
+    async def _authenticate_admin(request: Request) -> tuple[AuthInfo | None, int | None, Response | None]:
         """严格仅接受主 API Key（Bearer 头或已签发管理会话 Cookie），拒绝一切受限 key / 分享码。"""
         ip = _client_ip(request)
         raw_auth = request.headers.get("authorization", "").strip()
         if raw_auth:
-            bearer = extract_bearer(raw_auth)
-            if bearer and hmac.compare_digest(hash_secret(bearer), api_key_hash):
-                return AuthInfo(role=ROLE_POWER, scope="", key_id="power", client_ip=ip), None, None
-            # 网关/SSO 可能注入无关的 Authorization 头：无有效管理会话时才拒绝，否则回落 Cookie
+            if raw_auth.lower().startswith("bearer"):
+                bearer = extract_bearer(raw_auth)
+                if bearer and hmac.compare_digest(hash_secret(bearer), api_key_hash):
+                    return AuthInfo(role=ROLE_POWER, scope="", key_id="power", client_ip=ip), None, None
+                return (
+                    None,
+                    None,
+                    _json_response({"error": "未授权：管理端仅允许使用主 API Key 访问"}, 401),
+                )
+            # 非 Bearer 头（如前置网关/SSO 注入的 Basic 头）允许继续检查管理会话 Cookie
 
         cookie_val = request.cookies.get(ADMIN_COOKIE_NAME, "").strip()
-        exp_ts = _verify_cookie(cookie_val)
+        exp_ts = await anyio.to_thread.run_sync(_verify_cookie, cookie_val)
         if exp_ts is not None:
             if request.method in ("POST", "PUT", "PATCH", "DELETE") and not _is_csrf_safe(request):
                 return None, None, _json_response({"error": "跨站请求已被拦截 (CSRF)"}, 403)
@@ -395,7 +401,8 @@ def build_admin_routes(svc: Service) -> list[Route]:
             return _json_response({"error": "跨站请求已被拦截 (CSRF)"}, 403)
         ip = _client_ip(request)
         cookie_val = request.cookies.get(ADMIN_COOKIE_NAME, "").strip()
-        if _verify_cookie(cookie_val) is not None:
+        exp_ts = await anyio.to_thread.run_sync(_verify_cookie, cookie_val)
+        if exp_ts is not None:
             await anyio.to_thread.run_sync(svc.store.revoke_admin_session, cookie_val.split(".")[1])
             await anyio.to_thread.run_sync(
                 lambda: _safe_audit(
@@ -413,19 +420,21 @@ def build_admin_routes(svc: Service) -> list[Route]:
     async def admin_session(request: Request) -> Response:
         raw_auth = request.headers.get("authorization", "").strip()
         if raw_auth:
-            bearer = extract_bearer(raw_auth)
-            if bearer and hmac.compare_digest(hash_secret(bearer), api_key_hash):
-                return _json_response(_session_payload(authenticated=True, exp_ts=None))
-            return _json_response({"error": "未授权：管理端仅允许使用主 API Key 访问"}, 401)
+            if raw_auth.lower().startswith("bearer"):
+                bearer = extract_bearer(raw_auth)
+                if bearer and hmac.compare_digest(hash_secret(bearer), api_key_hash):
+                    return _json_response(_session_payload(authenticated=True, exp_ts=None))
+                return _json_response({"error": "未授权：管理端仅允许使用主 API Key 访问"}, 401)
+            # 非 Bearer 头回落检查 Cookie
 
         cookie_val = request.cookies.get(ADMIN_COOKIE_NAME, "").strip()
-        exp_ts = _verify_cookie(cookie_val)
+        exp_ts = await anyio.to_thread.run_sync(_verify_cookie, cookie_val)
         if exp_ts is None:
             return _json_response(_session_payload(authenticated=False))
         return _json_response(_session_payload(authenticated=True, exp_ts=exp_ts))
 
     async def admin_overview(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
 
@@ -482,7 +491,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
     # ==================== 目录与文件管理 ====================
 
     async def admin_files(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
 
@@ -538,7 +547,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response(payload)
 
     async def admin_stat(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         key = request.query_params.get("key", "")
@@ -578,7 +587,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response(data)
 
     async def admin_mkdir(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -594,7 +603,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response({"ok": True, "path": created})
 
     async def admin_upload_plan(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -661,7 +670,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response(payload)
 
     async def admin_upload_part_urls(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -686,7 +695,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response({"parts": [{"part": p.part, "url": p.url} for p in parts]})
 
     async def admin_upload_complete(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -709,7 +718,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response({"ok": True, "path": fi.path, "size": fi.size, "etag": fi.etag})
 
     async def admin_upload_abort(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -729,7 +738,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response({"ok": True})
 
     async def admin_download(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         key = request.query_params.get("key", "")
@@ -770,7 +779,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return RedirectResponse(url=url, status_code=302, headers=_no_store_headers())
 
     async def admin_presign_download(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -817,7 +826,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response({"path": single_path, "url": url, "expires_at": exp.isoformat()})
 
     async def admin_text_get(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         key = request.query_params.get("key", "")
@@ -845,7 +854,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response(payload)
 
     async def admin_text_post(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -933,7 +942,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response(res)
 
     async def admin_move(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -958,7 +967,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
             return _json_response({"error": str(exc)}, _status_for_error(exc))
 
     async def admin_copy(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -977,7 +986,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response({"ok": True, "path": dst.strip("/")})
 
     async def admin_delete(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -997,7 +1006,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
     # ==================== 有效期管理 (Expiring Objects & Janitor) ====================
 
     async def admin_expiries_list(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         directory = request.query_params.get("directory", "")
@@ -1058,7 +1067,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response(payload)
 
     async def admin_expiries_set(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -1089,7 +1098,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response(res)
 
     async def admin_janitor(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
 
@@ -1111,7 +1120,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
     # ==================== 在途分片上传管理 ====================
 
     async def admin_pending_uploads(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         directory = request.query_params.get("directory", "")
@@ -1136,7 +1145,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         )
 
     async def admin_pending_upload_abort(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -1158,7 +1167,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
     # ==================== 授权凭据管理 (Upload Key / Share Link / Share Key / Drop Link) ====================
 
     async def admin_grants_list(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         kind = request.query_params.get("kind", "").strip()
@@ -1184,7 +1193,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response(payload)
 
     async def admin_grants_create(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         try:
@@ -1343,7 +1352,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response(payload, 201)
 
     async def admin_grant_update(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         grant_id = request.path_params.get("grant_id", "")
@@ -1391,7 +1400,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response({"ok": True, "grant": _serialize_grant(updated, svc.now())})
 
     async def admin_grant_revoke(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         grant_id = request.path_params.get("grant_id", "")
@@ -1402,7 +1411,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
         return _json_response({"ok": True, "id": grant_id, "kind": kind})
 
     async def admin_grant_delete(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         grant_id = request.path_params.get("grant_id", "")
@@ -1415,7 +1424,7 @@ def build_admin_routes(svc: Service) -> list[Route]:
     # ==================== 审计日志 ====================
 
     async def admin_audit_logs(request: Request) -> Response:
-        auth, _, err = _authenticate_admin(request)
+        auth, _, err = await _authenticate_admin(request)
         if err is not None or auth is None:
             return err  # type: ignore[return-value]
         action = request.query_params.get("action", "").strip()

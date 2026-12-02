@@ -1049,4 +1049,5 @@ class Store:
                     "DELETE FROM audit_logs WHERE ts <= ?",
                     (audit_cutoff,),
                 ).rowcount
+                self._conn.execute("DELETE FROM admin_sessions WHERE expires_at <= ?", (_fmt_dt(now),))
                 return c1, c2

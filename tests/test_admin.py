@@ -413,13 +413,23 @@ async def test_admin_review_fixes_regressions(tmp_path: Path) -> None:
                 assert (await replay.get("/api/admin/overview")).status_code == 401
                 await replay.aclose()
 
-                # 同源 Origin 正向放行；无关 Authorization 头在有会话时回落 Cookie
+                # 同源 Origin 正向放行；无关非 Bearer Authorization 头在有会话时回落 Cookie（含 /session 与 /overview）
                 assert (await client.post("/api/admin/auth", json={"api_key": cfg.api_key})).status_code == 200
                 ok = await client.post(
                     "/api/admin/mkdir", json={"path": "origin_ok"}, headers={"Origin": "https://files.example.com"}
                 )
                 assert ok.status_code == 200
+                assert (
+                    await client.get("/api/admin/session", headers={"Authorization": "Basic Zm9vOmJhcg=="})
+                ).json()["authenticated"] is True
                 assert (await client.get("/api/admin/overview", headers={"Authorization": "Basic Zm9vOmJhcg=="})).status_code == 200
+                # 显式传入错误的 Bearer token 时绝不静默回落 Cookie，必须严格返回 401
+                assert (
+                    await client.get("/api/admin/overview", headers={"Authorization": "Bearer ukey_1234_wrong"})
+                ).status_code == 401
+                assert (
+                    await client.get("/api/admin/session", headers={"Authorization": "Bearer ukey_1234_wrong"})
+                ).status_code == 401
 
                 # 幽灵有效期：目标不存在时新建不继承；已过期记录不会回写到编辑后的文件
                 store.schedule_expiry("ghost/new.md", now[0] - timedelta(hours=1))
@@ -502,5 +512,85 @@ async def test_admin_review_fixes_regressions(tmp_path: Path) -> None:
                     f"/api/admin/grants/{sp_old.id}", json={"expires_at": (now[0] + timedelta(hours=2)).isoformat()}
                 )
                 assert r8.status_code == 409
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_multipart_upload_chain_and_root_prefix(tmp_path: Path) -> None:
+    now = [datetime(2026, 12, 2, 2, 0, tzinfo=timezone.utc)]
+    cfg = Config(
+        api_key="master-admin-api-key-0123456789abcdef",
+        addr=":8080",
+        host="127.0.0.1",
+        port=8080,
+        public_url="https://files.example.com",
+        db_path=str(tmp_path / "prefixed.db"),
+        endpoint="https://tos-s3-cn-beijing.volces.com",
+        public_endpoint="",
+        region="cn-beijing",
+        access_key="ak",
+        secret_key="sk",
+        bucket="rdos-prefixed",
+        root_prefix="exchange/",
+        rate_limit_rpm=0,
+    )
+    store = Store(cfg.db_path, now_fn=lambda: now[0])
+    fake = FakeObjectStore()
+    app = create_app(cfg, store, fake, enable_janitor=False)
+    app.state.service.now = lambda: now[0]
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                assert (await client.post("/api/admin/auth", json={"api_key": cfg.api_key})).status_code == 200
+
+                # 1) 分片上传完整链路：plan -> part-urls -> complete
+                r_plan = await client.post(
+                    "/api/admin/upload/plan",
+                    json={"directory": "dataset", "filename": "bundle.tar", "size_bytes": 12 << 20, "part_size_mb": 5, "ttl_minutes": 90},
+                )
+                assert r_plan.status_code == 200 and r_plan.json()["mode"] == "multipart"
+                uid = r_plan.json()["upload_id"]
+                assert r_plan.json()["part_count"] == 3
+
+                r_parts = await client.post(
+                    "/api/admin/upload/part-urls",
+                    json={"directory": "dataset", "filename": "bundle.tar", "upload_id": uid, "part_numbers": [1, 2, 3]},
+                )
+                assert r_parts.status_code == 200 and len(r_parts.json()["parts"]) == 3
+
+                fake.seed_part(uid, 1, 5 << 20, '"et1"')
+                fake.seed_part(uid, 2, 5 << 20, '"et2"')
+                fake.seed_part(uid, 3, 2 << 20, '"et3"')
+
+                r_comp = await client.post(
+                    "/api/admin/upload/complete",
+                    json={"directory": "dataset", "filename": "bundle.tar", "upload_id": uid},
+                )
+                assert r_comp.status_code == 200 and r_comp.json()["size"] == (12 << 20)
+
+                # 2) 在途分片查看与中止清理 (/api/admin/uploads & /api/admin/uploads/abort)
+                r_plan2 = await client.post(
+                    "/api/admin/upload/plan",
+                    json={"directory": "dataset", "filename": "orphan.tar", "size_bytes": 10 << 20, "part_size_mb": 5},
+                )
+                uid2 = r_plan2.json()["upload_id"]
+                r_mpus = await client.get("/api/admin/uploads")
+                assert r_mpus.status_code == 200 and any(u["upload_id"] == uid2 for u in r_mpus.json()["uploads"])
+
+                r_ab = await client.post("/api/admin/uploads/abort", json={"path": "dataset/orphan.tar", "upload_id": uid2})
+                assert r_ab.status_code == 200
+                assert (await client.get("/api/admin/uploads")).json()["uploads"] == []
+
+                # 3) root_prefix="exchange/" 下文件列表、stat、目录迁移与到期清理全链路一致
+                r_stat = await client.get("/api/admin/stat", params={"key": "dataset/bundle.tar"})
+                assert r_stat.status_code == 200 and r_stat.json()["expires_at"] is not None
+
+                assert (await client.post("/api/admin/move", json={"src": "dataset", "dst": "dataset_v2", "is_dir": True})).status_code == 200
+                now[0] = now[0] + timedelta(minutes=120)
+                r_jan = await client.post("/api/admin/janitor", json={})
+                assert r_jan.json()["stats"]["expired_files_deleted"] == 1
+                assert not fake.exists("dataset_v2/bundle.tar")
     finally:
         store.close()

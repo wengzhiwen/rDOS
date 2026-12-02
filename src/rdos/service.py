@@ -1103,7 +1103,7 @@ class Service:
 
         if not allow_overwrite:
             dst_entries, _ = self.os.list(dst_abs, recursive=True, max_keys=1)
-            if dst_entries or self.os.exists(dst_abs + "/"):
+            if dst_entries or self.os.exists(dst_abs + "/") or self.os.exists(dst_abs):
                 raise ConflictError(f"目标目录已存在: {dst_dir}")
 
         # 逐层非递归遍历：同时收集文件与子目录（含仅有 0 字节占位对象的空目录）
@@ -1152,8 +1152,9 @@ class Service:
         for old_p, new_p in copied:
             self.store.move_expiry(old_p, new_p)
         rebased = self.store.rebase_grants(src_abs, dst_abs, is_dir=True)
-        total = len(files) + len(subdirs) + 1
-        self.os.delete_prefix(src_abs, max_items=total + 100)
+        while True:
+            if self.os.delete_prefix(src_abs, max_items=1000) < 1000:
+                break
         self.store.clear_expiry_prefix(src_abs)
         moved = len(files) if files else 1
         self._audit(
