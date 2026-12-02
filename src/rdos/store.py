@@ -530,6 +530,113 @@ class Store:
                 ).fetchall()
             return [_row_to_grant(r) for r in rows]
 
+    def list_all_grants(self, *, kind: str = "", status: str = "all") -> list[Grant]:
+        """管理端查询授权列表：支持按类型与状态 (all | active | expired | revoked) 过滤。"""
+        now_s = _fmt_dt(self._now())
+        clauses: list[str] = []
+        params: list[object] = []
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if status == "active":
+            clauses.append("revoked_at IS NULL AND expires_at > ?")
+            params.append(now_s)
+        elif status == "expired":
+            clauses.append("revoked_at IS NULL AND expires_at <= ?")
+            params.append(now_s)
+        elif status == "revoked":
+            clauses.append("revoked_at IS NOT NULL")
+
+        where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        sql = f"SELECT * FROM grants{where_sql} ORDER BY created_at DESC"
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+            return [_row_to_grant(r) for r in rows]
+
+    def update_grant(
+        self,
+        grant_id: str,
+        *,
+        expires_at: datetime | None = None,
+        note: str | None = None,
+        max_size_mb: int | None = None,
+        max_total_mb: int | None = None,
+        max_files: int | None = None,
+        max_downloads: int | None = None,
+        passcode: str | None = None,
+        blind: bool | None = None,
+    ) -> Grant | None:
+        """原子更新授权的有效期、备注、配额或提取码（已吊销凭据禁止修改）。"""
+        now = self._now()
+        now_s = _fmt_dt(now)
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute("SELECT * FROM grants WHERE id = ?", (grant_id,)).fetchone()
+                if row is None:
+                    return None
+                if row["revoked_at"] is not None:
+                    raise ValueError("已吊销的授权不能修改，请重新签发")
+
+                sets: list[str] = []
+                params: list[object] = []
+
+                if expires_at is not None:
+                    if row["kind"] == KIND_SPACE and expires_at > now:
+                        dup = self._conn.execute(
+                            """
+                            SELECT 1 FROM grants
+                            WHERE kind = ? AND secret_hash = ? AND id != ?
+                              AND revoked_at IS NULL AND expires_at > ?
+                            """,
+                            (KIND_SPACE, row["secret_hash"], grant_id, now_s),
+                        ).fetchone()
+                        if dup is not None:
+                            raise ValueError("该短读写码当前已被另一个有效空间占用，无法延长此过期授权")
+                    sets.append("expires_at = ?")
+                    params.append(_fmt_dt(expires_at))
+
+                if note is not None:
+                    sets.append("note = ?")
+                    params.append(note)
+                if max_size_mb is not None:
+                    sets.append("max_size_mb = ?")
+                    params.append(max_size_mb)
+                if max_total_mb is not None:
+                    sets.append("max_total_mb = ?")
+                    params.append(max_total_mb)
+                if max_files is not None:
+                    sets.append("max_files = ?")
+                    params.append(max_files)
+                if max_downloads is not None:
+                    sets.append("max_downloads = ?")
+                    params.append(max_downloads)
+                if passcode is not None:
+                    sets.append("passcode_hash = ?")
+                    params.append(hash_passcode(passcode) if passcode else "")
+                if blind is not None:
+                    sets.append("blind = ?")
+                    params.append(int(blind))
+
+                if sets:
+                    params.append(grant_id)
+                    self._conn.execute(
+                        f"UPDATE grants SET {', '.join(sets)} WHERE id = ?",
+                        tuple(params),
+                    )
+                updated = self._conn.execute("SELECT * FROM grants WHERE id = ?", (grant_id,)).fetchone()
+                assert updated is not None
+                return _row_to_grant(updated)
+
+    def delete_grant(self, grant_id: str) -> GrantKind | None:
+        """彻底删除指定授权记录（无论有效、过期或已吊销）。"""
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute("SELECT kind FROM grants WHERE id = ?", (grant_id,)).fetchone()
+                if row is None:
+                    return None
+                self._conn.execute("DELETE FROM grants WHERE id = ?", (grant_id,))
+                return row["kind"]
+
     def revoke_grant(self, grant_id: str) -> GrantKind | None:
         now_s = _fmt_dt(self._now())
         with self._lock:
@@ -697,6 +804,102 @@ class Store:
                 assert exp is not None and cre is not None
                 out.append(ExpiringObject(object_path=r["object_path"], expires_at=exp, created_at=cre))
             return out
+
+    def get_expiry(self, object_path: str) -> ExpiringObject | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM expiring_objects WHERE object_path = ?",
+                (object_path,),
+            ).fetchone()
+            if row is None:
+                return None
+            exp = _parse_dt(row["expires_at"])
+            cre = _parse_dt(row["created_at"])
+            assert exp is not None and cre is not None
+            return ExpiringObject(object_path=row["object_path"], expires_at=exp, created_at=cre)
+
+    def get_expiries_for_paths(self, paths: list[str]) -> dict[str, ExpiringObject]:
+        if not paths:
+            return {}
+        out: dict[str, ExpiringObject] = {}
+        with self._lock:
+            for start in range(0, len(paths), 400):
+                chunk = paths[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT * FROM expiring_objects WHERE object_path IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for r in rows:
+                    exp = _parse_dt(r["expires_at"])
+                    cre = _parse_dt(r["created_at"])
+                    assert exp is not None and cre is not None
+                    out[r["object_path"]] = ExpiringObject(
+                        object_path=r["object_path"], expires_at=exp, created_at=cre
+                    )
+        return out
+
+    def list_expiring_objects(self, *, prefix: str = "", limit: int = 500) -> list[ExpiringObject]:
+        """列出已计划自动过期的文件（按最近到期排序；使用精确半开区间匹配目录前缀，无 LIKE 通配符漏洞）。"""
+        lim = max(1, min(limit, 2000))
+        with self._lock:
+            if prefix:
+                lo = prefix + "/"
+                hi = prefix + "0"  # ord('/') + 1 == ord('0')
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM expiring_objects
+                    WHERE object_path = ? OR (object_path >= ? AND object_path < ?)
+                    ORDER BY expires_at ASC, object_path ASC
+                    LIMIT ?
+                    """,
+                    (prefix, lo, hi, lim),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM expiring_objects ORDER BY expires_at ASC, object_path ASC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            out: list[ExpiringObject] = []
+            for r in rows:
+                exp = _parse_dt(r["expires_at"])
+                cre = _parse_dt(r["created_at"])
+                assert exp is not None and cre is not None
+                out.append(ExpiringObject(object_path=r["object_path"], expires_at=exp, created_at=cre))
+            return out
+
+    def clear_expiry_prefix(self, directory: str) -> int:
+        """清除指定目录及其全部子路径下的过期计划。"""
+        with self._lock:
+            with self._conn:
+                if not directory:
+                    return self._conn.execute("DELETE FROM expiring_objects").rowcount
+                lo = directory + "/"
+                hi = directory + "0"
+                return self._conn.execute(
+                    "DELETE FROM expiring_objects WHERE object_path = ? OR (object_path >= ? AND object_path < ?)",
+                    (directory, lo, hi),
+                ).rowcount
+
+    def move_expiry(self, src_path: str, dst_path: str) -> None:
+        """文件移动/重命名时同步迁移其过期计划；若源文件永久保留则清除目标旧计划。"""
+        if src_path == dst_path:
+            return
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    "SELECT expires_at, created_at FROM expiring_objects WHERE object_path = ?",
+                    (src_path,),
+                ).fetchone()
+                self._conn.execute(
+                    "DELETE FROM expiring_objects WHERE object_path IN (?, ?)",
+                    (src_path, dst_path),
+                )
+                if row is not None:
+                    self._conn.execute(
+                        "INSERT INTO expiring_objects (object_path, expires_at, created_at) VALUES (?, ?, ?)",
+                        (dst_path, row["expires_at"], row["created_at"]),
+                    )
 
     # ---------- Audit Logs ----------
 

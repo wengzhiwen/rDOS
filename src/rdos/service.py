@@ -39,6 +39,7 @@ from .store import (
     KIND_SPACE,
     KIND_UPLOAD,
     AuditRecord,
+    ExpiringObject,
     Grant,
     GrantKind,
     Store,
@@ -53,6 +54,8 @@ DIRECT_PUT_MAX = 5 << 30       # 5 GiB
 DEFAULT_PART_SIZE = 64 << 20   # 64 MiB
 MAX_PRESIGN_MINUTES = 10_080   # 7 days
 MAX_GRANT_MINUTES = 43_200     # 30 days
+MAX_ADMIN_GRANT_MINUTES = 525_600  # 365 days
+MAX_OBJECT_EXPIRY_DAYS = 3650  # 10 years
 MAX_PRESIGN_BATCH = 200
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -988,6 +991,7 @@ class Service:
         if auth.scope and not key_within(auth.scope, d):
             raise PermissionDeniedError("路径超出授权目录范围")
         deleted = self.os.delete_prefix(d, max_items)
+        self.store.clear_expiry_prefix(d)
         self._audit(auth, "delete_tree", d, f"deleted={deleted}")
         return deleted
 
@@ -1064,8 +1068,191 @@ class Service:
             raise ConflictError(f"目标已存在: {dst} (如需覆盖请传 allow_overwrite=true)")
         self.os.copy(src_abs, dst_abs)
         self.os.delete(src_abs)
-        self.store.clear_expiry(src_abs)
+        self.store.move_expiry(src_abs, dst_abs)
         self._audit(auth, "move_file", dst_abs, f"src={src_abs}")
+
+    def move_directory(
+        self,
+        auth: AuthInfo,
+        src_dir: str,
+        dst_dir: str,
+        *,
+        allow_overwrite: bool = False,
+    ) -> int:
+        """移动或重命名整个目录（服务端递归复制全部子对象、迁移有效期计划并删除源前缀）。"""
+        self._require_manage(auth)
+        try:
+            src_rel = clean_dir_path(src_dir)
+            dst_rel = clean_dir_path(dst_dir)
+        except BadPathError as exc:
+            raise ValidationError(f"目录路径无效: {exc}") from exc
+        if not src_rel or not dst_rel:
+            raise ValidationError("目录路径不能为空（不支持移动根目录）")
+
+        src_abs = self.abs_dir_path(auth, src_rel)
+        dst_abs = self.abs_dir_path(auth, dst_rel)
+        if auth.scope and (not key_within(auth.scope, src_abs) or not key_within(auth.scope, dst_abs)):
+            raise PermissionDeniedError("路径超出授权目录范围")
+        if src_abs == dst_abs:
+            raise ValidationError("源目录与目标目录相同")
+        if dst_abs.startswith(src_abs + "/"):
+            raise ValidationError("不能将目录移动到其自身子目录内")
+
+        if not allow_overwrite:
+            dst_entries, _ = self.os.list(dst_abs, recursive=True, max_keys=1)
+            if dst_entries or self.os.exists(dst_abs + "/"):
+                raise ConflictError(f"目标目录已存在: {dst_dir}")
+
+        files: list[str] = []
+        cont = ""
+        while True:
+            page, cont = self.os.list(src_abs, recursive=True, max_keys=1000, cont_token=cont)
+            for e in page:
+                if not e.is_dir:
+                    files.append(e.path)
+            if len(files) > 2000:
+                raise QuotaExceededError("目录内文件超过 2000 个，请分批迁移")
+            if not cont:
+                break
+
+        has_placeholder = self.os.exists(src_abs + "/")
+        if not files and not has_placeholder:
+            raise NotFoundError(f"源目录不存在: {src_dir}")
+
+        prefix_len = len(src_abs)
+        for old_p in files:
+            new_p = dst_abs + old_p[prefix_len:]
+            self.os.copy(old_p, new_p)
+            self.store.move_expiry(old_p, new_p)
+
+        if has_placeholder or not files:
+            self.os.put_bytes(dst_abs + "/", b"", content_type="application/x-directory")
+
+        self.os.delete_prefix(src_abs, max_items=len(files) + 100)
+        self.store.clear_expiry_prefix(src_abs)
+        moved = len(files) if files else 1
+        self._audit(auth, "move_directory", dst_abs, f"src={src_abs} moved={moved}")
+        return moved
+
+    # ---------- 文件与目录有效期治理（PowerUser 专属） ----------
+
+    def list_object_expiries(
+        self,
+        auth: AuthInfo,
+        *,
+        directory: str = "",
+        limit: int = 500,
+    ) -> list[ExpiringObject]:
+        self._require_power(auth)
+        d = self.abs_dir_path(auth, directory) if directory.strip() else ""
+        return self.store.list_expiring_objects(prefix=d, limit=limit)
+
+    def set_object_expiry(
+        self,
+        auth: AuthInfo,
+        *,
+        files: list[str] | None = None,
+        dirs: list[str] | None = None,
+        expires_at: datetime | None = None,
+        ttl_minutes: int = 0,
+        clear: bool = False,
+        allow_root: bool = False,
+    ) -> dict[str, Any]:
+        """批量为指定文件或目录内全部文件设置、延长或清除自动过期时间。"""
+        self._require_power(auth)
+        file_list = [f for f in (files or []) if str(f).strip()]
+        dir_list = [d for d in (dirs or []) if d is not None]
+        if not file_list and not dir_list:
+            raise ValidationError("请至少指定一个文件或目录")
+        if len(file_list) + len(dir_list) > 200:
+            raise ValidationError("单次批量设置有效期上限为 200 项")
+
+        now = self.now()
+        target_exp: datetime | None = None
+        if not clear:
+            if expires_at is not None:
+                target_exp = expires_at
+            elif ttl_minutes > 0:
+                target_exp = now + timedelta(minutes=ttl_minutes)
+            else:
+                raise ValidationError("请提供有效的 expires_at、ttl_minutes (>0) 或传 clear=true 设为永久有效")
+            if target_exp <= now:
+                raise ValidationError("到期时间必须晚于当前时间")
+            if target_exp > now + timedelta(days=MAX_OBJECT_EXPIRY_DAYS):
+                raise ValidationError(f"到期时间最长不超过 {MAX_OBJECT_EXPIRY_DAYS} 天")
+
+        clean_files: list[str] = []
+        for f in file_list:
+            abs_p = self.abs_file_path(auth, f)
+            if not clear and not self.os.exists(abs_p):
+                raise NotFoundError(f"文件不存在: {f}")
+            clean_files.append(abs_p)
+
+        clean_dirs: list[str] = []
+        for raw_d in dir_list:
+            d_abs = self.abs_dir_path(auth, raw_d)
+            if not d_abs and not allow_root:
+                raise ValidationError("对整个根目录批量设置有效期需显式传 allow_root=true")
+            clean_dirs.append(d_abs)
+
+        affected = 0
+        if clear:
+            for abs_p in clean_files:
+                self.store.clear_expiry(abs_p)
+                affected += 1
+            for d_abs in clean_dirs:
+                affected += self.store.clear_expiry_prefix(d_abs)
+            self._audit(
+                auth,
+                "clear_object_expiry",
+                clean_files[0] if len(clean_files) == 1 and not clean_dirs else (clean_dirs[0] if len(clean_dirs) == 1 and not clean_files else "/"),
+                f"affected={affected}",
+            )
+            return {"ok": True, "cleared": True, "affected": affected, "expires_at": None}
+
+        assert target_exp is not None
+        seen: set[str] = set()
+        for abs_p in clean_files:
+            if abs_p not in seen:
+                self.store.schedule_expiry(abs_p, target_exp)
+                seen.add(abs_p)
+                affected += 1
+
+        for d_abs in clean_dirs:
+            cont = ""
+            dir_files: list[str] = []
+            while True:
+                page, cont = self.os.list(d_abs, recursive=True, max_keys=1000, cont_token=cont)
+                for e in page:
+                    if not e.is_dir:
+                        dir_files.append(e.path)
+                if len(dir_files) > 5000:
+                    raise QuotaExceededError("单次目录递归设置有效期上限为 5000 个文件")
+                if not cont:
+                    break
+            for p in dir_files:
+                if p not in seen:
+                    self.store.schedule_expiry(p, target_exp)
+                    seen.add(p)
+                    affected += 1
+
+        target_label = (
+            clean_files[0]
+            if len(clean_files) == 1 and not clean_dirs
+            else (clean_dirs[0] or "/" if len(clean_dirs) == 1 and not clean_files else "/")
+        )
+        self._audit(
+            auth,
+            "set_object_expiry",
+            target_label,
+            f"affected={affected} expires_at={target_exp.isoformat()}",
+        )
+        return {
+            "ok": True,
+            "cleared": False,
+            "affected": affected,
+            "expires_at": target_exp.isoformat(),
+        }
 
     def get_download_url(
         self,
@@ -1116,10 +1303,12 @@ class Service:
 
     # ---------- 授权管理（PowerUser 专属） ----------
 
-    def _validate_grant_ttl(self, ttl_minutes: int) -> timedelta:
+    def _validate_grant_ttl(self, ttl_minutes: int, *, allow_long_ttl: bool = False) -> timedelta:
         mins = ttl_minutes if ttl_minutes > 0 else 1440
-        if mins > MAX_GRANT_MINUTES:
-            raise ValidationError(f"ttl_minutes 最长 {MAX_GRANT_MINUTES} (30 天)")
+        cap = MAX_ADMIN_GRANT_MINUTES if allow_long_ttl else MAX_GRANT_MINUTES
+        if mins > cap:
+            days = cap // 1440
+            raise ValidationError(f"ttl_minutes 最长 {cap} ({days} 天)")
         return timedelta(minutes=mins)
 
     def create_upload_key(
@@ -1133,6 +1322,7 @@ class Service:
         max_files: int = 0,
         note: str = "",
         allow_root: bool = False,
+        allow_long_ttl: bool = False,
     ) -> tuple[str, Grant]:
         self._require_power(auth)
         d = self.abs_dir_path(auth, directory)
@@ -1140,7 +1330,7 @@ class Service:
             raise ValidationError("未指定 directory（授权整个根目录风险极高）；如确需授权根目录请传 allow_root=true")
         if max_size_mb < 0 or max_total_mb < 0 or max_files < 0:
             raise ValidationError("大小与文件数上限不能为负")
-        ttl = self._validate_grant_ttl(ttl_minutes)
+        ttl = self._validate_grant_ttl(ttl_minutes, allow_long_ttl=allow_long_ttl)
         token, grant = self.store.create_grant(
             kind=KIND_UPLOAD,
             directory=d,
@@ -1164,6 +1354,7 @@ class Service:
         passcode: str = "",
         max_downloads: int = 0,
         allow_root: bool = False,
+        allow_long_ttl: bool = False,
     ) -> tuple[str, str, Grant]:
         """创建分享链接（支持目录浏览页 `/s/<token>` 或单文件可吊销分享 `/s/<token>` + 短链 `/d/<token>`）。"""
         self._require_power(auth)
@@ -1186,7 +1377,7 @@ class Service:
             if not d and not allow_root:
                 raise ValidationError("未指定 directory（分享整个根目录风险极高）；如确需分享根目录请传 allow_root=true")
 
-        ttl = self._validate_grant_ttl(ttl_minutes)
+        ttl = self._validate_grant_ttl(ttl_minutes, allow_long_ttl=allow_long_ttl)
         token, grant = self.store.create_grant(
             kind=KIND_SHARE,
             directory=d,
@@ -1219,6 +1410,7 @@ class Service:
         blind: bool = True,
         note: str = "",
         allow_root: bool = False,
+        allow_long_ttl: bool = False,
     ) -> tuple[str, Grant]:
         """创建 Web 拖拽上传投放页链接（`/u/<token>`），对方无需 MCP 客户端即可用浏览器上传。"""
         self._require_power(auth)
@@ -1229,7 +1421,7 @@ class Service:
             raise ValidationError("大小与文件数上限不能为负")
         if passcode and (len(passcode) < 4 or len(passcode) > 64):
             raise ValidationError("passcode 长度须在 4~64 字符之间")
-        ttl = self._validate_grant_ttl(ttl_minutes)
+        ttl = self._validate_grant_ttl(ttl_minutes, allow_long_ttl=allow_long_ttl)
         token, grant = self.store.create_grant(
             kind=KIND_DROP,
             directory=d,
@@ -1257,6 +1449,7 @@ class Service:
         max_files: int = 0,
         note: str = "",
         allow_root: bool = False,
+        allow_long_ttl: bool = False,
     ) -> tuple[str, str, str, Grant]:
         """创建 Send Anywhere 风格的易输入短 share_key（默认 6 位数字），持有者可在 Web GUI 上任意读写指定目录及其子目录。"""
         self._require_power(auth)
@@ -1265,7 +1458,7 @@ class Service:
             raise ValidationError("未指定 directory（授权整个根目录读写风险极高）；如确需授权根目录请传 allow_root=true")
         if max_size_mb < 0 or max_total_mb < 0 or max_files < 0:
             raise ValidationError("大小与文件数上限不能为负")
-        ttl = self._validate_grant_ttl(ttl_minutes)
+        ttl = self._validate_grant_ttl(ttl_minutes, allow_long_ttl=allow_long_ttl)
         try:
             plain_key, grant = self.store.create_space_key(
                 directory=d,
@@ -1292,6 +1485,101 @@ class Service:
     def list_grants(self, auth: AuthInfo) -> list[GrantInfo]:
         self._require_power(auth)
         return [to_grant_info(g) for g in self.store.list_grants()]
+
+    def list_all_grants(
+        self,
+        auth: AuthInfo,
+        *,
+        kind: str = "",
+        status: str = "all",
+    ) -> list[Grant]:
+        self._require_power(auth)
+        if kind and kind not in (KIND_UPLOAD, KIND_SHARE, KIND_DROP, KIND_SPACE):
+            raise ValidationError(f"不支持的授权类型: {kind}")
+        if status not in ("all", "active", "expired", "revoked"):
+            raise ValidationError(f"不支持的状态过滤: {status}")
+        return self.store.list_all_grants(kind=kind, status=status)
+
+    def update_grant(
+        self,
+        auth: AuthInfo,
+        grant_id: str,
+        *,
+        expires_at: datetime | None = None,
+        ttl_minutes: int | None = None,
+        note: str | None = None,
+        max_size_mb: int | None = None,
+        max_total_mb: int | None = None,
+        max_files: int | None = None,
+        max_downloads: int | None = None,
+        passcode: str | None = None,
+        blind: bool | None = None,
+    ) -> Grant:
+        self._require_power(auth)
+        gid = grant_id.strip()
+        if not gid:
+            raise ValidationError("缺少授权 id")
+
+        for field_name, val in (
+            ("max_size_mb", max_size_mb),
+            ("max_total_mb", max_total_mb),
+            ("max_files", max_files),
+            ("max_downloads", max_downloads),
+        ):
+            if val is not None and val < 0:
+                raise ValidationError(f"{field_name} 不能为负")
+
+        if passcode is not None and passcode != "" and (len(passcode) < 4 or len(passcode) > 64):
+            raise ValidationError("passcode 长度须在 4~64 字符之间（传空字符串可取消提取码）")
+
+        now = self.now()
+        target_exp = expires_at
+        if target_exp is None and ttl_minutes is not None:
+            if ttl_minutes <= 0:
+                raise ValidationError("ttl_minutes 必须大于 0")
+            if ttl_minutes > MAX_ADMIN_GRANT_MINUTES:
+                raise ValidationError(f"ttl_minutes 最长 {MAX_ADMIN_GRANT_MINUTES} (365 天)")
+            target_exp = now + timedelta(minutes=ttl_minutes)
+        elif target_exp is not None:
+            if target_exp <= now:
+                raise ValidationError("新的到期时间必须晚于当前时间（如需立即失效请使用吊销）")
+            if target_exp > now + timedelta(minutes=MAX_ADMIN_GRANT_MINUTES):
+                raise ValidationError("新的到期时间最长不超过当前起 365 天")
+
+        try:
+            updated = self.store.update_grant(
+                gid,
+                expires_at=target_exp,
+                note=note.strip() if note is not None else None,
+                max_size_mb=max_size_mb,
+                max_total_mb=max_total_mb,
+                max_files=max_files,
+                max_downloads=max_downloads,
+                passcode=passcode,
+                blind=blind,
+            )
+        except ValueError as exc:
+            raise ConflictError(str(exc)) from exc
+
+        if updated is None:
+            raise NotFoundError(f"未找到 id 为 {gid!r} 的授权")
+
+        self._audit(
+            auth,
+            "update_grant",
+            updated.target_file or updated.directory or "/",
+            f"id={gid} kind={updated.kind} exp={updated.expires_at.isoformat()}",
+        )
+        return updated
+
+    def delete_grant(self, auth: AuthInfo, grant_id: str) -> GrantKind:
+        self._require_power(auth)
+        gid = grant_id.strip()
+        kind = self.store.delete_grant(gid)
+        if kind is None:
+            raise NotFoundError(f"未找到 id 为 {gid!r} 的授权记录")
+        self._audit(auth, "delete_grant", "", f"id={gid} kind={kind}")
+        return kind
 
     def revoke_grant(self, auth: AuthInfo, grant_id: str) -> GrantKind:
         self._require_power(auth)

@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from .admin import build_admin_routes
 from .auth import (
     ROLE_POWER,
     SlidingWindowRateLimiter,
@@ -253,7 +254,7 @@ def create_app(
                     except asyncio.CancelledError:
                         pass
 
-    routes: list[BaseRoute] = list(build_web_routes(svc))
+    routes: list[BaseRoute] = [*build_web_routes(svc), *build_admin_routes(svc)]
     routes.append(_ExactASGIRoute("/mcp", app=mcp_app))
 
     app = Starlette(routes=routes, lifespan=lifespan)
